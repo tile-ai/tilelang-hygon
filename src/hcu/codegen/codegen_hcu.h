@@ -235,6 +235,7 @@ private:
   bool enable_cache_warmup_{false};
   // Whether the current function uses cache warmup
   bool has_cache_warmup_{false};
+  bool uses_distributed_metadata_{false};
   // The name of the barrier array in shared memory
   const std::string barrier_name_ = "barrier";
   // The alignment of the barrier array in shared memory
