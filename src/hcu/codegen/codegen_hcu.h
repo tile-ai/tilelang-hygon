@@ -237,6 +237,7 @@ private:
   // Whether the current function uses cache warmup
   bool has_cache_warmup_{false};
   bool uses_distributed_metadata_{false};
+  std::unordered_set<std::string> ipc_remote_source_param_names_;
   // The name of the barrier array in shared memory
   const std::string barrier_name_ = "barrier";
   // The alignment of the barrier array in shared memory
