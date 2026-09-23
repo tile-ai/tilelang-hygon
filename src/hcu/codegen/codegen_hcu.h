@@ -238,6 +238,7 @@ private:
   bool has_cache_warmup_{false};
   bool uses_distributed_metadata_{false};
   std::unordered_set<std::string> ipc_remote_source_param_names_;
+  std::unordered_set<const VarNode *> kernel_param_vars_;
   // The name of the barrier array in shared memory
   const std::string barrier_name_ = "barrier";
   // The alignment of the barrier array in shared memory
