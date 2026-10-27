@@ -12,6 +12,7 @@
 #include <tvm/tirx/op.h>
 
 #include <optional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,6 +26,7 @@ namespace codegen {
 class CodeGenTileLangHCU final : public CodeGenC {
 public:
   CodeGenTileLangHCU();
+  void Init(bool output_ssa);
   std::string Finish();
   bool UsesDistributedMetadata() const { return uses_distributed_metadata_; }
   void SetTarget(Target target) { target_ = std::move(target); }
@@ -236,9 +238,11 @@ private:
   bool enable_cache_warmup_{false};
   // Whether the current function uses cache warmup
   bool has_cache_warmup_{false};
+  // Module state accumulates across AddFunction calls until Finish().
   bool uses_distributed_metadata_{false};
-  std::unordered_set<std::string> ipc_remote_source_param_names_;
-  std::unordered_set<const VarNode *> kernel_param_vars_;
+
+  bool TryEmitDistributedCall(const tirx::Call &call, std::ostream &os);
+  void EmitDistributedDeclarations(std::ostream &os);
   // The name of the barrier array in shared memory
   const std::string barrier_name_ = "barrier";
   // The alignment of the barrier array in shared memory
