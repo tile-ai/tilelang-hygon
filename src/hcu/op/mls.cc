@@ -7,6 +7,8 @@
 #include "hcu/op/builtin.h"
 #include "hcu/op/gemm_partition.h"
 #include "hcu/target_utils.h"
+#include "hcu/utils/async_copy_utils.h"
+#include "hcu/utils/load_warp_partition.h"
 #include "hcu/utils/mls_boundary.h"
 #include "hcu/utils/mls_gemm_dep.h"
 #include "layout/layout.h"
@@ -34,13 +36,15 @@ bool UsesGfx946MlsCompat(const std::string &arch) {
   return arch == "gfx946" || arch == "gfx948";
 }
 
-bool GetNoImplicitAsyncCommitWait(const Map<String, ObjectRef> &annotations) {
-  auto value = annotations.Get(attr::kAsyncCopyNoImplicitCommitWait);
-  if (!value) {
-    return false;
-  }
-  const auto *flag = value.value().as<IntImmNode>();
-  return flag != nullptr && flag->value != 0;
+int GetMlsResourceAxis(const Map<String, ObjectRef> &annotations) {
+  auto value = annotations.Get("tl.mls_resource_axis");
+  if (!value)
+    return 0;
+  const auto *axis = value.value().as<IntImmNode>();
+  ICHECK(axis && !axis->dtype.is_bool() &&
+         (axis->value == -1 || axis->value == -2))
+      << "tl.mls_resource_axis must be a compile-time integer: -1 or -2";
+  return static_cast<int>(axis->value);
 }
 
 } // namespace
@@ -68,7 +72,9 @@ MatrixLoad MakeMatrixLoadFromCopy(const CopyNode &copy) {
   node->mn_boundary = static_cast<int>(MlsBoundaryMode::kAnalyze);
   node->k_boundary = static_cast<int>(MlsBoundaryMode::kAnalyze);
   node->no_implicit_async_commit_wait_ =
-      GetNoImplicitAsyncCommitWait(copy.annotations);
+      hcu::ShouldOmitImplicitAsyncCommitWait(copy.annotations);
+  node->mls_resource_axis_ = GetMlsResourceAxis(copy.annotations);
+  node->lds_descriptor_ = GetMlsLdsDescriptorFromAnnotations(copy.annotations);
   if (auto mls_trans = GetMlsTransFromAnnotations(copy.annotations)) {
     node->mls_trans_ = mls_trans.value();
   }
@@ -295,8 +301,9 @@ Optional<PrimExpr> TryGetMlsPackedLeadingElemOffset(
 
 MatrixLoad::MatrixLoad(Array<PrimExpr> args,
                        Map<String, ObjectRef> annotations) {
-  ICHECK_EQ(args.size(), 4)
-      << "matrix_load expects src_region, dst_region, mn_boundary, k_boundary";
+  ICHECK(args.size() == 4 || args.size() == 5)
+      << "matrix_load expects src_region, dst_region, mn_boundary, k_boundary"
+         "[, bypass_l1]";
   BufferRegion src_region = NormalizeToBufferRegion(args[0]);
   BufferRegion dst_region = NormalizeToBufferRegion(args[1]);
   auto src_ranges = src_region->region;
@@ -324,8 +331,16 @@ MatrixLoad::MatrixLoad(Array<PrimExpr> args,
       static_cast<int>(MlsModeFromInt(args[2].as<IntImmNode>()->value));
   node->k_boundary =
       static_cast<int>(MlsModeFromInt(args[3].as<IntImmNode>()->value));
+  if (args.size() == 5) {
+    const auto *bypass = args[4].as<IntImmNode>();
+    ICHECK(bypass && (bypass->value == 0 || bypass->value == 1))
+        << "matrix_load bypass_l1 must be a compile-time bool";
+    node->bypass_l1_ = bypass->value != 0;
+  }
   node->no_implicit_async_commit_wait_ =
-      GetNoImplicitAsyncCommitWait(annotations);
+      hcu::ShouldOmitImplicitAsyncCommitWait(annotations);
+  node->mls_resource_axis_ = GetMlsResourceAxis(annotations);
+  node->lds_descriptor_ = GetMlsLdsDescriptorFromAnnotations(annotations);
   if (auto mls_trans = GetMlsTransFromAnnotations(annotations)) {
     node->mls_trans_ = mls_trans.value();
   }
@@ -520,47 +535,28 @@ int MlsScopedWarpIdOffset(const Range &thread_bounds, Target target) {
 void ComputeMlsWarpPartition(bool trans, int block_mn, int block_k,
                              int block_size, Target target, int elem_bits,
                              int &warp_mn, int &warp_k, int &mls_tile_mn,
-                             int &mls_tile_k, int requested_lds_bits) {
+                             int &mls_tile_k, int requested_lds_bits,
+                             int requested_tile_mn, int requested_tile_k) {
   int num_warps = block_size / TargetHcuGetWarpSize(target);
   ICHECK(num_warps >= 1) << "num_warps must be >= 1";
-
+  ICHECK((requested_tile_mn == 0) == (requested_tile_k == 0))
+      << "MLS descriptor requires both tile dimensions";
   auto try_config = [&](const MlsTileConfig &config) -> bool {
     int tile_mn = config.tile_mn;
     int tile_k = config.tile_k;
-    if (block_k % tile_k != 0 || block_mn % tile_mn != 0)
+    if (requested_tile_mn != 0 &&
+        (tile_mn != requested_tile_mn || tile_k != requested_tile_k))
       return false;
-    const int slots_mn = block_mn / tile_mn;
-    const int slots_k = block_k / tile_k;
-    const int slots_major = trans ? slots_k : slots_mn;
-    const int max_major = std::min(slots_major, num_warps);
-    for (int w_major = max_major; w_major >= 1; --w_major) {
-      if (num_warps % w_major != 0)
-        continue;
-      const int w_minor = num_warps / w_major;
-      const int wm = trans ? w_minor : w_major;
-      const int wk = trans ? w_major : w_minor;
-      if (config.require_no_repeat) {
-        if (wm * tile_mn > block_mn || block_mn % (wm * tile_mn) != 0)
-          continue;
-        if (wk * tile_k > block_k || block_k % (wk * tile_k) != 0)
-          continue;
-      } else {
-        // Fallback atoms may repeat work when an axis has more warps than
-        // tiles.  When there are fewer warps than tiles, however, every warp
-        // must receive an integral number of atoms; otherwise the generic MLS
-        // iteration count truncates and leaves the remainder unloaded.
-        if ((wm <= slots_mn && slots_mn % wm != 0) ||
-            (wk <= slots_k && slots_k % wk != 0)) {
-          continue;
-        }
-      }
-      warp_mn = wm;
-      warp_k = wk;
-      mls_tile_mn = tile_mn;
-      mls_tile_k = tile_k;
-      return true;
-    }
-    return false;
+    const auto repeat_policy = config.require_no_repeat
+                                   ? hcu::LoadWarpRepeatPolicy::kDisallow
+                                   : hcu::LoadWarpRepeatPolicy::kAllow;
+    if (!hcu::TryComputeLoadWarpPartition(trans, block_mn, block_k, num_warps,
+                                          tile_mn, tile_k, repeat_policy,
+                                          warp_mn, warp_k))
+      return false;
+    mls_tile_mn = tile_mn;
+    mls_tile_k = tile_k;
+    return true;
   };
 
   auto try_configs = [&](const MlsTileConfig *configs, int config_count) {
@@ -615,7 +611,9 @@ void ComputeMlsWarpPartition(bool trans, int block_mn, int block_k,
   ICHECK(false) << "No valid MLS tile config for "
                 << (trans ? "trans" : "non-trans") << ": block_mn=" << block_mn
                 << " block_k=" << block_k << " num_warps=" << num_warps
-                << " elem_bits=" << elem_bits;
+                << " elem_bits=" << elem_bits
+                << " requested_tile=" << requested_tile_mn << "x"
+                << requested_tile_k;
 }
 
 LayoutMap MatrixLoadNode::InferLayout(const LayoutInferArgs &T,
@@ -630,6 +628,8 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
   if (!TargetIsHCU(T.target)) {
     LOG(FATAL) << "matrix_load is only supported on HCU target";
   }
+  ICHECK(!bypass_l1_ || UsesGfx946MlsCompat(GetHcuArchString(T.target)))
+      << "matrix_load bypass_l1=True requires gfx946/gfx948";
 
   ICHECK(dst->shape.size() >= 2)
       << "dst must have rank >= 2; MN×K tile uses the last two dimensions";
@@ -664,6 +664,14 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
   int tile_mn, tile_k, warp_m, warp_k;
   const bool src_fp4 = src->dtype.is_float4();
   const int requested_lds_bits = dst->dtype.bits();
+  int requested_mn = 0, requested_k = 0;
+  if (lds_descriptor_.defined()) {
+    const auto &desc = lds_descriptor_.value();
+    ICHECK_EQ(desc->trans, mls_trans);
+    ICHECK_EQ(desc->physical_bits, requested_lds_bits);
+    requested_mn = desc->tile_mn;
+    requested_k = desc->tile_k;
+  }
   ICHECK(!src_fp4 || src->dtype.is_float4_e2m1fn())
       << "matrix_load global FP4 source must use packed float4_e2m1fn, got "
       << src->dtype;
@@ -675,10 +683,10 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
       << "gfx92a FP4 matrix_load destination must use "
          "float4_e2m1_unpacked, got "
       << dst->dtype;
-  ComputeMlsWarpPartition(mls_trans, static_cast<int>(block_mn),
-                          static_cast<int>(block_k), block_size, T.target,
-                          src_fp4 ? 4 : src->dtype.bits(), warp_m, warp_k,
-                          tile_mn, tile_k, requested_lds_bits);
+  ComputeMlsWarpPartition(
+      mls_trans, static_cast<int>(block_mn), static_cast<int>(block_k),
+      block_size, T.target, src_fp4 ? 4 : src->dtype.bits(), warp_m, warp_k,
+      tile_mn, tile_k, requested_lds_bits, requested_mn, requested_k);
   size_t nr = this->src_ranges.size();
   ICHECK(nr >= 2);
   PrimExpr block_mn_base, block_k_base;
@@ -725,8 +733,14 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
                            analyzer)
      << ", "
      << MlsResolveBoundary(mn_boundary, block_mn_base, mn_length_raw, block_mn,
-                           analyzer)
-     << ">";
+                           analyzer);
+  if (bypass_l1_ || mls_resource_axis_ != 0)
+    ss << ", " << (bypass_l1_ ? "true" : "false");
+  if (mls_resource_axis_ != 0) {
+    const bool resource_is_k = (mls_resource_axis_ == -1) == mls_trans;
+    ss << ", tl::mls::mls_resource_axis::" << (resource_is_k ? "k" : "mn");
+  }
+  ss << ">";
 
   Buffer src_buf = T.buffer_remap.count(src) ? T.buffer_remap[src] : src;
   Buffer dst_buf = T.buffer_remap.count(dst) ? T.buffer_remap[dst] : dst;
@@ -933,7 +947,8 @@ MatrixStoreProducerPartition(const Map<String, ObjectRef> &annotations,
       *policy.get(), dep->gemm_m, dep->gemm_n, dep->gemm_k, dep->gemm_k_pack,
       bits, block_size, target, dep->a_from_mls, dep->b_from_mls,
       !dep->gemm_trans_a, dep->gemm_trans_b, dep->min_m_per_warp,
-      dep->min_n_per_warp, dep->gemm_mmac_k);
+      dep->min_n_per_warp, dep->gemm_mmac_k, dep->a_lds_descriptor,
+      dep->b_lds_descriptor);
   ICHECK_EQ(policy->k_warp, 1)
       << "matrix_store does not support replicated split-K producer fragments";
   return {policy->m_warp, policy->n_warp};
@@ -1131,6 +1146,22 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   MatrixLoadNode::RegisterReflection();
   MatrixStoreNode::RegisterReflection();
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def(
+      "tl.GetMlsPackedLeadingAccess",
+      [](Buffer buffer, Array<Range> ranges, int tile_mn, int tile_k,
+         bool trans, Target target,
+         int physical_bits) -> Optional<Array<PrimExpr>> {
+        auto offset = TryGetMlsPackedLeadingElemOffset(
+            buffer, ranges, tile_mn, tile_k, trans, target, physical_bits);
+        if (!offset) {
+          return std::nullopt;
+        }
+        auto size = TryGetMlsDstActualSizeBytes(buffer, tile_mn, tile_k, trans,
+                                                target, physical_bits);
+        ICHECK(size.defined());
+        return Array<PrimExpr>{
+            offset.value(), MlsDstActualPlaneExtentElems(buffer, size.value())};
+      });
   refl::GlobalDef().def(
       "tl.ComputeMlsWarpPartition",
       [](bool trans, int block_mn, int block_k, int block_size, Target target,

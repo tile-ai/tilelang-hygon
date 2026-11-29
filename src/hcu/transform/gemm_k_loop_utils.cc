@@ -61,11 +61,12 @@ bool StmtContainsAsyncCopy(const Stmt &stmt) {
   return found;
 }
 
-bool StmtContainsMlsAsyncLoad(const Stmt &stmt) {
+bool StmtContainsExternAsyncLoad(const Stmt &stmt) {
   bool found = false;
   PostOrderVisit(stmt, [&found](const ObjectRef &node) {
     if (const auto *call = node.as<CallNode>()) {
-      if (IsMlsAsyncLoadExternCall(call)) {
+      if (IsMlsAsyncLoadExternCall(call) || IsMlsLoadTileExternCall(call) ||
+          IsTlsImg2ColLoadExternCall(call)) {
         found = true;
       }
     }
@@ -227,11 +228,11 @@ const ForNode *FindOwnedWaitPlanKLoop(const Stmt &stmt) {
   const ForNode *k_loop = loops.front();
   // The plan derives its wait counts from the commit groups it can count in
   // the K loop body, which holds only while every producer it accounts for is
-  // one it recognized. A matrix-load producer commits its DMA into the same
-  // group counter but is issued by its own lowering, so a K loop carrying one
-  // has no wait plan this pass can author: decline ownership and let the
+  // one it recognized. MLS/TLS producers commit their DMA into the same
+  // group counter but are issued by their own lowering, so a K loop carrying
+  // one has no wait plan this pass can author: decline ownership and let the
   // in-place lowering of the commit/wait attrs stand.
-  if (StmtContainsMlsAsyncLoad(k_loop->body)) {
+  if (StmtContainsExternAsyncLoad(k_loop->body)) {
     return nullptr;
   }
   if (!StmtContainsAsyncCopy(k_loop->body) &&

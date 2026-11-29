@@ -26,7 +26,7 @@ static bool IsMatrixLoadCall(const CallNode *call) {
   if (!call->op.as<OpNode>())
     return false;
   std::string name = call->op.as<OpNode>()->name;
-  if (name == "tl.tileop.matrix_load") {
+  if (name == "tl.tileop.matrix_load" || name == "tl.tileop.hcu_img2col_load") {
     return true;
   }
   if (name != "tl.tileop.copy") {
@@ -353,7 +353,20 @@ int PropagationTirCollector::GetCallStmtOrder(const CallNode *call) const {
 bool PropagationTirCollector::ProducerIsMatrixLoad(const Buffer &buffer) const {
   for (const ProducerRecord &rec : GetProducerRecords(buffer)) {
     if (rec.call != nullptr &&
-        (IsMatrixLoadCall(rec.call) || IsMlsLoadTileExternCall(rec.call))) {
+        (IsMatrixLoadCall(rec.call) || IsMlsLoadTileExternCall(rec.call) ||
+         IsTlsImg2ColLoadExternCall(rec.call))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PropagationTirCollector::ProducerIsTlsImg2ColLoad(
+    const Buffer &buffer) const {
+  for (const ProducerRecord &rec : GetProducerRecords(buffer)) {
+    if (rec.call != nullptr &&
+        (rec.call->op.same_as(Op::Get("tl.tileop.hcu_img2col_load")) ||
+         IsTlsImg2ColLoadExternCall(rec.call))) {
       return true;
     }
   }

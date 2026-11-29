@@ -107,6 +107,16 @@ std::vector<std::string> SplitTopLevelTemplateArgs(const std::string &text) {
   return args;
 }
 
+std::optional<MlsResourceAxis>
+RequestedResourceAxis(const std::vector<std::string> &args) {
+  const std::string axis = MlsParseResourceAxis(args);
+  if (axis == "auto_select")
+    return std::nullopt;
+  if (axis == "mn")
+    return MlsResourceAxis::kMN;
+  return MlsResourceAxis::kK;
+}
+
 std::string MlsBaseTemplateFromLoadTile(
     const std::string &sym,
     MlsKAddressMode mode = MlsKAddressMode::kAbsoluteRebase,
@@ -118,6 +128,8 @@ std::string MlsBaseTemplateFromLoadTile(
                  sym.size() - std::strlen(kMlsLoadTilePrefix) - 1));
   ICHECK_GE(args.size(), 8U)
       << "mls_load_tile expects at least 8 template args";
+  if (!requested_axis.has_value())
+    requested_axis = RequestedResourceAxis(args);
   std::ostringstream os;
   os << "tl::mls::tilelang_mls_base<";
   size_t base_arg_count = 8;
@@ -171,7 +183,7 @@ std::string EncodeEstablishedMlsLoadTile(const std::string &sym,
   size_t idx = MlsLoadTileBoundaryIndex(args);
   while (args.size() < idx + 2)
     args.emplace_back("-1");
-  args.resize(idx + 2);
+  // Preserve cache-policy arguments after the two boundary modes.
   // Settled 0/1 so one-shot and a later SpecializeAxisFilter do not re-analyze.
   args[idx] = MlsModeLiteral(refresh_k == "true" ? MlsBoundaryMode::kRefresh
                                                  : MlsBoundaryMode::kSkip);
@@ -1078,13 +1090,20 @@ public:
     // axis.
     const bool initialized_here = !initialized_scopes_.count(key);
     if (initialized_here) {
-      seq.push_back(
-          MakeExternStmt("tl::mls::set_window_origin",
-                         {StringImm(obj_name), call->args[5], call->args[6]}));
+      // update_* below takes an absolute coordinate relative to this window.
+      // Keep its moving axis at zero, including when a sibling reduction loop
+      // starts a new lexical scope after a wrapped/non-affine K traversal.
+      const bool fast_is_mn = fast_is_mn_.count(key);
+      PrimExpr mn =
+          fast_is_mn ? tirx::make_zero(call->args[5].dtype()) : call->args[5];
+      PrimExpr k =
+          fast_is_mn ? call->args[6] : tirx::make_zero(call->args[6].dtype());
+      seq.push_back(MakeExternStmt("tl::mls::set_window_origin",
+                                   {StringImm(obj_name), mn, k}));
       initialized_scopes_[key] = scope_depth_;
     }
 
-    AppendAbsoluteAxisUpdates(call, sym, obj_name, key, initialized_here, &seq);
+    AppendAbsoluteAxisUpdates(call, sym, obj_name, key, &seq);
     AppendAsyncLoad(call, sym, obj_name, &seq);
     ICHECK(!seq.empty());
     return seq.size() == 1 ? seq[0] : Stmt(SeqStmt(seq));
@@ -1093,7 +1112,7 @@ public:
 private:
   void AppendAbsoluteAxisUpdates(const CallNode *call, const std::string &sym,
                                  const std::string &obj_name,
-                                 const std::string &key, bool initialized_here,
+                                 const std::string &key,
                                  std::vector<Stmt> *seq) {
     if (full_window_each_load_.count(key)) {
       return;
@@ -1102,18 +1121,14 @@ private:
       auto mn_filt = SpecializeAxisFilter(call, sym, /*is_mn=*/true);
       const std::string update_mn_sym =
           std::string("tl::mls::update_mn_base<") + mn_filt + ">";
-      PrimExpr mn_base = initialized_here
-                             ? tirx::make_const(call->args[5].dtype(), 0)
-                             : call->args[5];
+      PrimExpr mn_base = call->args[5];
       seq->push_back(
           MakeExternStmt(update_mn_sym, {StringImm(obj_name), mn_base}));
     } else {
       auto k_filt = SpecializeAxisFilter(call, sym, /*is_mn=*/false);
       const std::string update_k_sym =
           std::string("tl::mls::update_k_base<") + k_filt + ">";
-      PrimExpr k_base = initialized_here
-                            ? tirx::make_const(call->args[6].dtype(), 0)
-                            : call->args[6];
+      PrimExpr k_base = call->args[6];
       seq->push_back(
           MakeExternStmt(update_k_sym, {StringImm(obj_name), k_base}));
     }
@@ -1259,7 +1274,13 @@ private:
         SpecializeAxisFilter(call, sym, /*is_mn=*/true);
     std::ostringstream async_sym;
     async_sym << "tl::mls::async_load<" << data_type << ", " << refresh_k
-              << ", " << refresh_mn << ">";
+              << ", " << refresh_mn;
+    const auto template_args = SplitTopLevelTemplateArgs(
+        sym.substr(std::strlen(kMlsLoadTilePrefix),
+                   sym.size() - std::strlen(kMlsLoadTilePrefix) - 1));
+    if (MlsParseBypassL1(template_args))
+      async_sym << ", true";
+    async_sym << ">";
     seq->push_back(
         MakeExternStmt(async_sym.str(), {StringImm(obj_name), call->args[7],
                                          call->args[6], call->args[5]}));
@@ -1658,6 +1679,11 @@ private:
   MlsResourceAxis
   AnalyzeResourceAxis(const std::string &sym, const std::string &key,
                       const std::vector<const CallNode *> &all_calls) const {
+    auto args = SplitTopLevelTemplateArgs(
+        sym.substr(std::strlen(kMlsLoadTilePrefix),
+                   sym.size() - std::strlen(kMlsLoadTilePrefix) - 1));
+    if (auto axis = RequestedResourceAxis(args))
+      return *axis;
     auto counts = MlsWarpAccessCountsFromLoadTile(sym);
     if (!counts)
       return MlsResourceAxis::kMN;

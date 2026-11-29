@@ -127,6 +127,7 @@ public:
   int GetCallStmtOrder(const CallNode *call) const;
 
   bool ProducerIsMatrixLoad(const Buffer &buffer) const;
+  bool ProducerIsTlsImg2ColLoad(const Buffer &buffer) const;
   bool ProducerIsDsReadFormat(const Buffer &buffer) const;
   bool ConsumerIsGemm(const Buffer &buffer) const;
 

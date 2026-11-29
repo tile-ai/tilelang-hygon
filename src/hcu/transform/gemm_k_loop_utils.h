@@ -39,11 +39,11 @@ bool StmtContainsMma(const tirx::Stmt &stmt);
 bool StmtContainsAsyncCopy(const tirx::Stmt &stmt);
 
 /*!
- * \brief Check whether a statement contains a matrix-load async producer.
+ * \brief Check whether a statement contains an MLS/TLS extern producer.
  * \param stmt The statement to search.
- * \return True if at least one tl::mls::async_load extern call is found.
+ * \return True for MLS async_load/mls_load_tile or TLS img2col extern calls.
  */
-bool StmtContainsMlsAsyncLoad(const tirx::Stmt &stmt);
+bool StmtContainsExternAsyncLoad(const tirx::Stmt &stmt);
 
 /*!
  * \brief Check whether a statement is an MMA cluster.
@@ -114,7 +114,7 @@ bool FuncHasRegisterPipeline(const tirx::Stmt &stmt);
  *
  * The fence planner replaces a pipeline's commit/wait pairs -- barriers
  * included -- when a single GEMM K loop is a register pipeline or a compiler
- * pipeline with at least two stages, and it issues no matrix-load async
+ * pipeline with at least two stages, and it issues no MLS/TLS extern async
  * producers, whose commits the plan's accounting does not cover.
  *
  * \param stmt The statement to inspect.

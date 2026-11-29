@@ -13,6 +13,7 @@
 #include "hcu/op/mls.h"
 #include "hcu/target_utils.h"
 #include "hcu/transform/async_copy_injector.h"
+#include "hcu/utils/async_copy_utils.h"
 #include "hcu/utils/gemm_lds_strategy_utils.h"
 #include "op/utils.h"
 #include "transform/common/loop_fusion_utils.h"
@@ -456,9 +457,10 @@ private:
     PassContext pass_ctx = PassContext::Current();
     bool enable_async_copy =
         pass_ctx->GetConfig<Bool>(kEnableAsyncCopy, Bool(true)).value();
-    bool no_implicit_commit_wait = GetNoImplicitAsyncCommitWait(op);
+    bool no_implicit_commit_wait =
+        ShouldOmitImplicitAsyncCommitWait(op.annotations);
     bool explicit_async_semantics =
-        no_implicit_commit_wait || GetIsAsyncCopy(op);
+        GetNoImplicitAsyncCommitWait(op) || GetIsAsyncCopy(op);
     if (!enable_async_copy && !explicit_async_semantics) {
       return AnnotateCacheSwizzle(op, LowerNormalCopy(op, lower_args, analyzer),
                                   lower_args, analyzer);
@@ -510,7 +512,9 @@ private:
                     << "), no_implicit_async_commit_wait="
                     << no_implicit_commit_wait
                     << ", is_async_copy=" << GetIsAsyncCopy(op);
-      if (no_implicit_commit_wait) {
+      // Group ownership does not permit an explicit async_copy to silently
+      // become synchronous when its transaction constraints are not met.
+      if (no_implicit_commit_wait && !GetIsAsyncCopy(op)) {
         DLOG(WARNING)
             << "Pipeline-managed async copy fallback to normal copy because "
                "HCU async-copy rewrite found no eligible global->shared "

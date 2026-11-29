@@ -2052,7 +2052,10 @@ def matmul_mls_reverse_k(
             B_shared = T.alloc_shared((block_K, block_N), in_dtype)
             C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
             T.clear(C_local)
-            for k in T.serial(num_k):
+            # The gfx946 performance model mishandles the negative immediate
+            # in the rolled loop's s_cmpk_eq_i32 termination check. Keep this
+            # regression unrolled until the model fixes sign extension.
+            for k in T.unroll(num_k):
                 k_tile = (num_k - 1 - k) * block_K
                 T.matrix_load(A[by * block_M, k_tile], A_shared)
                 T.matrix_load(B[k_tile, bx * block_N], B_shared)
