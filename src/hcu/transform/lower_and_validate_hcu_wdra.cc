@@ -14,6 +14,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <set>
 #include <vector>
 
 namespace tvm {
@@ -64,7 +65,7 @@ bool IsSharedSync(const Stmt &stmt) {
   if (const auto *eval = stmt.as<EvaluateNode>()) {
     if (const auto *call = eval->value.as<CallNode>()) {
       if (call->op.same_as(builtin::tvm_storage_sync()) &&
-          !call->args.empty()) {
+          call->args.size() == 1) {
         if (const auto *scope = call->args[0].as<StringImmNode>()) {
           return scope->value == "shared" || scope->value == "shared.dyn";
         }
@@ -480,6 +481,50 @@ private:
   }
 };
 
+class AppendHcuABarrierInvalidation : public StmtMutator {
+private:
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key != tirx::attr::thread_extent ||
+        Downcast<IterVar>(op->node)->thread_tag != "threadIdx.x") {
+      return StmtMutator::VisitStmt_(op);
+    }
+
+    std::set<int> ids;
+    PostOrderVisit(op->body, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      if (call == nullptr || !call->op.same_as(abarrier_init())) {
+        return;
+      }
+      const auto *id = call->args[0].as<IntImmNode>();
+      ICHECK(id != nullptr)
+          << "HCU abarrier cleanup requires constant abarrier_init IDs";
+      ICHECK_GE(id->value, 0);
+      ICHECK_LT(id->value, 16);
+      ids.insert(static_cast<int>(id->value));
+    });
+    if (ids.empty()) {
+      return ffi::GetRef<Stmt>(op);
+    }
+
+    Array<Stmt> invalidations;
+    for (int id : ids) {
+      invalidations.push_back(Evaluate(Call(DataType::Void(), abarrier_inv(),
+                                            {IntImm(DataType::Int(32), id)})));
+    }
+    Stmt cleanup = SeqStmt::Flatten(invalidations);
+    Array<Stmt> body;
+    if (const auto *seq = op->body.as<SeqStmtNode>()) {
+      body = seq->seq;
+    } else {
+      body.push_back(op->body);
+    }
+    AttrStmt result = ffi::GetRef<AttrStmt>(op);
+    result.CopyOnWrite()->body =
+        SeqStmt::Flatten(EnsureFinalSharedSync(body), cleanup);
+    return result;
+  }
+};
+
 class ValidateHcuWdraVisitor : public StmtExprVisitor {
 public:
   explicit ValidateHcuWdraVisitor(int waves_per_tg)
@@ -683,10 +728,15 @@ Pass LowerAndValidateHcuWdra() {
     if (!f->HasNonzeroAttr(tirx::attr::kIsGlobalFunc)) {
       return f;
     }
-    if (!ShouldApplyHcuWdra(f, target.value(), ctx)) {
-      return f;
+    if (ShouldApplyHcuWdra(f, target.value(), ctx)) {
+      f = ApplyLowerAndValidateHcuWdra(f);
     }
-    return ApplyLowerAndValidateHcuWdra(f);
+    // Keep cleanup independent of WDRA and after its role validation.
+    if (TargetSupportsHcuABarrier(target.value())) {
+      AppendHcuABarrierInvalidation append_invalidation;
+      f.CopyOnWrite()->body = append_invalidation(f->body);
+    }
+    return f;
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.LowerAndValidateHcuWdra", {});
 }
