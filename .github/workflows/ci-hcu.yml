@@ -1,7 +1,12 @@
 # Hygon HCU self-hosted CI (opt-in).
 #
-# Aligns with GitLab (.gitlab-ci.yml): nmz runner + dev base image, das-build.sh, wheel install.
-# GitLab does not set `image:` in-repo; runner tag `nmz` binds the same Harbor dev image.
+# Mirrors the GitLab staging test job (.gitlab-ci.yml): a base DTK image with DTK
+# preinstalled, a pip index derived from the installed DTK version, the AICC
+# installer script, wheel build via das-build.sh and das-regression.sh.
+# Matrix matches GitLab staging: 26.04/py3.10 and 26.10/py3.12, both torch 2.11.0.
+#
+# Pull requests run only after the `ready-hcu` label is added. Every push removes
+# the label again (hcu-label-reset.yml), so it has to be re-added to retrigger.
 #
 # Branch gating via repo variables HCU_CI_PUSH_BRANCHES / HCU_CI_PR_BASE_BRANCHES
 # (comma-separated). workflow_dispatch always runs.
@@ -19,17 +24,11 @@ on:
         default: true
   pull_request:
     types:
-      - opened
-      - synchronize
-      - reopened
+      - labeled
   push:
 
 permissions:
   contents: read
-
-concurrency:
-  group: hcu-ci-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   PYTHONDEVMODE: "1"
@@ -38,13 +37,12 @@ env:
   COLUMNS: "100"
   FORCE_COLOR: "1"
   CLICOLOR_FORCE: "1"
-  # Match GitLab CI variables (.gitlab-ci.yml); infra URLs from repo variables
-  PIP_INDEX_URL: ${{ vars.HCU_PIP_INDEX_URL }}
-  PIP_TRUSTED_HOST: ${{ vars.HCU_PIP_TRUSTED_HOST }}
-  PKG_BASE_URL: ${{ vars.HCU_PKG_BASE_URL }}
-  DTK_VERSION: "dtk26.04"
-  DTK_PKG_NAME: "DTK-26.04-rc4-centos8-x86_64.tar.gz"
-  TORCH_VERSION: "2.10.0"
+  # Infra endpoints are org-level variables (same as release-pypi-hcu.yml):
+  # PYPI_URL / HARBOR_SITE / RESOURCE_SERVER_URL.
+  # PIP_INDEX_URL / PIP_TRUSTED_HOST are derived from the DTK version baked into
+  # the container image, so no per-branch pin is needed.
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
   CISMI_TIMEOUT: "3600"
   TILEKERNELS_REF: "staging"
   TILEKERNELS_DIR: ${{ github.workspace }}/TileKernels
@@ -53,19 +51,37 @@ env:
 
 jobs:
   hcu-tests:
-    name: HCU Tests
+    name: HCU Tests (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
+    concurrency:
+      group: hcu-ci-${{ github.ref }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+      cancel-in-progress: true
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         vars.HCU_CI_PUSH_BRANCHES != '' &&
         contains(format(',{0},', vars.HCU_CI_PUSH_BRANCHES), format(',{0},', github.ref_name))) ||
       (github.event_name == 'pull_request' &&
+        github.event.action == 'labeled' &&
+        github.event.label.name == 'ready-hcu' &&
         vars.HCU_CI_PR_BASE_BRANCHES != '' &&
         contains(format(',{0},', vars.HCU_CI_PR_BASE_BRANCHES), format(',{0},', github.base_ref)))
     runs-on: nmz4-test
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk_version: "26.04"
+            dtk_image_tag: "26.04-rockylinux8.6-py3.10"
+            torch_version: "2.11.0"
+          - dtk_version: "26.10"
+            dtk_image_tag: "26.10-rockylinux8.6-py3.12"
+            torch_version: "2.11.0"
+    env:
+      TORCH_VERSION: ${{ matrix.torch_version }}
     container:
-      image: ${{ vars.HCU_DEV_CONTAINER_IMAGE }}
+      # DTK is baked into the image, so /opt/dtk is already present.
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_image_tag }}
       # --privileged required for hy-smi/CIsmi; verified on nmz27 Harbor image + bridge network
       options: --privileged --ipc=host --shm-size=64g --group-add=video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --ulimit stack=-1:-1 --ulimit memlock=-1:-1 --device=/dev/kfd --device=/dev/dri -v /usr/local/hyhal:/usr/local/hyhal:ro -v /opt/hyhal:/opt/hyhal:ro
     steps:
@@ -75,65 +91,60 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Install DTK
+      - name: Prepare DTK environment and pip index
         run: |
-          export_dtk_env() {
-            # shellcheck disable=SC1091
-            source /opt/dtk/env.sh
-            {
-              echo "PATH=${PATH}"
-              echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"
-              echo "ROCM_PATH=${ROCM_PATH:-/opt/dtk}"
-              echo "USE_ROCM=ON"
-              echo "HIP_PATH=${HIP_PATH:-/opt/dtk/hip}"
-              echo "HYHAL_PATH=${HYHAL_PATH:-/opt/hyhal}"
-              [[ -n "${CPLUS_INCLUDE_PATH:-}" ]] && echo "CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH}"
-              [[ -n "${C_INCLUDE_PATH:-}" ]] && echo "C_INCLUDE_PATH=${C_INCLUDE_PATH}"
-              [[ -n "${CMAKE_PREFIX_PATH:-}" ]] && echo "CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
-              [[ -n "${LIBRARY_PATH:-}" ]] && echo "LIBRARY_PATH=${LIBRARY_PATH}"
-            } >> "${GITHUB_ENV}"
-          }
-
-          install_dtk_from_tar() {
-            local tar_path="$1"
-            cp -f "${tar_path}" /opt/ || mv "${tar_path}" /opt/
-            cd /opt && tar -xzf "$(basename "${tar_path}")" && mv dtk-* dtk
-            export_dtk_env
-          }
-
-          local_archived="/ArchivedFile/dtk-pkg/${DTK_VERSION}/${DTK_PKG_NAME}"
-          if [[ -f "${local_archived}" ]]; then
-            echo "Using local DTK: ${local_archived}"
-            install_dtk_from_tar "${local_archived}"
-          elif [[ -f /opt/dtk/env.sh ]]; then
-            echo "Using existing /opt/dtk"
-            export_dtk_env
-          else
-            dtk_url="${PKG_BASE_URL}/dtk-pkg/${DTK_VERSION}/${DTK_PKG_NAME}"
-            echo "Downloading DTK from ${dtk_url}"
-            curl -fL --retry 3 --retry-delay 5 -o "/tmp/${DTK_PKG_NAME}" "${dtk_url}"
-            install_dtk_from_tar "/tmp/${DTK_PKG_NAME}"
+          # -u is intentionally omitted: /opt/dtk/env.sh is not written for nounset.
+          set -eo pipefail
+          if [[ ! -f /opt/dtk/env.sh ]]; then
+            echo "::error::DTK not found in container image (${{ matrix.dtk_image_tag }}); expected /opt/dtk/env.sh"
+            exit 1
           fi
+          if [[ -z "${PYPI_URL:-}" ]]; then
+            echo "::error::vars.PYPI_URL is not set"
+            exit 1
+          fi
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          # DTK version without dots, e.g. 26.10 -> 2610 (same as the GitLab test job)
+          DTK_VER="$(tr -d '.' < /opt/dtk/.info/version-dev 2>/dev/null || true)"
+          if [[ -z "${DTK_VER}" && -f /opt/dtk/.info/rocm_version ]]; then
+            DTK_VER="$(tr -d '.' < /opt/dtk/.info/rocm_version)"
+          fi
+          if [[ -z "${DTK_VER}" ]]; then
+            echo "::error::Cannot determine DTK version from /opt/dtk/.info"
+            exit 1
+          fi
+          PIP_INDEX="${PYPI_URL%/}/nightly/dtk${DTK_VER}/+simple/"
+          PIP_HOST="$(printf '%s' "${PYPI_URL}" | sed -E 's#^https?://##; s#[:/].*##')"
+          {
+            echo "PATH=${PATH}"
+            echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"
+            echo "ROCM_PATH=${ROCM_PATH:-/opt/dtk}"
+            echo "USE_ROCM=ON"
+            echo "HIP_PATH=${HIP_PATH:-/opt/dtk/hip}"
+            echo "HYHAL_PATH=${HYHAL_PATH:-/opt/hyhal}"
+            [[ -n "${CPLUS_INCLUDE_PATH:-}" ]] && echo "CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH}"
+            [[ -n "${C_INCLUDE_PATH:-}" ]] && echo "C_INCLUDE_PATH=${C_INCLUDE_PATH}"
+            [[ -n "${CMAKE_PREFIX_PATH:-}" ]] && echo "CMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+            [[ -n "${LIBRARY_PATH:-}" ]] && echo "LIBRARY_PATH=${LIBRARY_PATH}"
+            echo "DTK_VER=${DTK_VER}"
+            echo "PIP_INDEX_URL=${PIP_INDEX}"
+            echo "PIP_TRUSTED_HOST=${PIP_HOST}"
+          } >> "${GITHUB_ENV}"
+          echo "DTK ${DTK_VER}; PIP_INDEX_URL=${PIP_INDEX}"
 
       - name: Install AICC
         run: |
-          install_aicc_run() {
-            local run_file="$1"
-            cp "${run_file}" ./
-            chmod +x "$(basename "${run_file}")"
-            yes | bash "$(basename "${run_file}")"
-            echo "AICC install done: $(basename "${run_file}")"
-          }
-
-          aicc_base="${PKG_BASE_URL}/ai_cc/Nightly"
-          latest_run=$(curl -fsSL "${aicc_base}/" | grep -oE 'dtk_llvm-1\.0\.0%2B[^"]+\.run' | sort -u | sort -t '.' -k4,4nr | head -n1)
-          if [[ -z "${latest_run}" ]]; then
-            echo "Skip AICC install (no dtk_llvm_*.run on ${aicc_base})"
-            exit 0
+          set -euo pipefail
+          if [[ -z "${RESOURCE_SERVER_URL:-}" ]]; then
+            echo "::error::vars.RESOURCE_SERVER_URL is not set"
+            exit 1
           fi
-          echo "Downloading AICC: ${aicc_base}/${latest_run}"
-          curl -fL --retry 3 --retry-delay 5 -o "/tmp/${latest_run}" "${aicc_base}/${latest_run}"
-          install_aicc_run "/tmp/${latest_run}"
+          installer="${RESOURCE_SERVER_URL%/}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          echo "Downloading AICC installer: ${installer}"
+          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/hcu_llvm_installer.sh "${installer}"
+          # The installer detects the installed DTK version and picks the matching AICC.
+          bash /tmp/hcu_llvm_installer.sh
 
       - name: Sync submodules
         run: |
@@ -158,12 +169,8 @@ jobs:
           echo "PY=$(command -v python3)" >> "${GITHUB_ENV}"
           python3 --version
           pip3 install --upgrade pip setuptools wheel
-          # GitLab test job order (.gitlab-ci.yml)
-          pip3 install "torch==${TORCH_VERSION}" triton cismi hcusmi==1.0.0+630c16a6.dirty
-          # Pin NumPy before installing binary extensions to keep the C-API ABI consistent.
-          pip3 install "numpy>=1.26,<2" \
-            --index-url https://mirrors.aliyun.com/pypi/simple/ \
-            --trusted-host mirrors.aliyun.com
+          # GitLab staging test job order (.gitlab-ci.yml)
+          pip3 install "torch==${TORCH_VERSION}" "triton==3.6.0" cismi hcusmi==1.0.0+630c16a6.dirty
           # Generic deps from public mirror (avoid slow/missing pkgs on internal devpi)
           pip3 install -r requirements.txt -r requirements-dev.txt \
             --index-url https://mirrors.aliyun.com/pypi/simple/ \
@@ -182,15 +189,28 @@ jobs:
             test -f /opt/dtk/include/hsa/hsa.h || test -f /opt/hyhal/include/hsa/hsa.h
             NO_TOOLCHAIN_VERSION=1 NO_GIT_VERSION=1 bash das-build.sh
             pip3 install dist/*.whl
+            # NumPy 2 is installed after the binary extension build, as in GitLab CI
+            pip3 install "numpy>=2" \
+              --index-url https://mirrors.aliyun.com/pypi/simple/ \
+              --trusted-host mirrors.aliyun.com
           fi
           # GitLab test job: regression deps (not full requirements-test.txt)
           pip3 install allure-pytest pytest-xdist einops \
             --index-url https://mirrors.aliyun.com/pypi/simple/ \
             --trusted-host mirrors.aliyun.com
-          pip3 install "flash-attn==2.8.3+dtk2604.torch2100.2609071852.g4bb8ca" \
-            --index-url https://pypi.sourcefind.cn/nightly/dtk2604/ \
-            --trusted-host pypi.sourcefind.cn \
-            --no-deps
+          # flash-attn: pick the build matching this DTK + torch from the internal nightly index
+          fa_tag="torch${TORCH_VERSION//./}"
+          fa_index="${PIP_INDEX_URL%/}"
+          ver="$(pip index versions flash-attn --index-url "${fa_index}" 2>&1 | grep -Eo "[0-9][^() ]*${fa_tag}[^() ]*" | head -n1 || true)"
+          echo "flash-attn candidate for ${fa_tag}: ${ver:-NOT-FOUND}"
+          if [[ -n "${ver}" ]]; then
+            pip3 install "flash-attn==${ver}" \
+              --index-url "${fa_index}" \
+              --trusted-host "${PIP_TRUSTED_HOST}" \
+              --no-deps
+          else
+            echo "::warning::no flash-attn matching ${fa_tag} on ${fa_index}, skip"
+          fi
           python3 -c "import torch; print('torch:', torch.__version__)"
           python3 -m torch.utils.collect_env || true
 
@@ -202,7 +222,7 @@ jobs:
       - name: Clone TileKernels
         run: |
           rm -rf "${TILEKERNELS_DIR}"
-          git clone -b "${TILEKERNELS_REF}" \
+          git clone --depth 1 --single-branch -b "${TILEKERNELS_REF}" \
             "https://github.com/HYGON-AI/TileKernels-das.git" \
             "${TILEKERNELS_DIR}"
 
@@ -240,6 +260,16 @@ jobs:
             TEST_RESULTS_DIR="${GITHUB_WORKSPACE}/das-results" \
             GENERATE_ALLURE_REPORT=1 \
             bash das-regression.sh --junitxml="${GITHUB_WORKSPACE}/das-results/allure-results/results.xml"
+
+      - name: Upload wheel and test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          path: |
+            dist/*.whl
+            das-results/allure-results/results.xml
+          if-no-files-found: warn
 
       - name: List generated files
         if: ${{ !cancelled() }}
