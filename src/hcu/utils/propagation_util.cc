@@ -3,8 +3,9 @@
  * \brief Implementation of propagation utilities.
  *
  * Design: Use PropagationTirCollector for node lookup (covers non-TileOperator
- * like ieee_mul). mls_tile is derived locally by MatrixLoad/DsReadFormat/Gemm
- * via ComputeMlsWarpPartition, no propagation to query MatrixLoad needed.
+ * like ieee_mul). Producer LDS descriptors are planned by AnnotateMlsGemmDep
+ * and consumed by readers/GEMM. Legacy paths without metadata retain local
+ * MLS inference.
  */
 
 #include "propagation_util.h"

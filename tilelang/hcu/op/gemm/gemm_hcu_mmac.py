@@ -117,6 +117,8 @@ def _resolve_hcu_mls_meta(gemm_node, A, B, block_size: int, target: Target):
     trans_c = _int_annotation(annotations, "trans_c")
     a_ds_read_alt = _int_annotation(annotations, "tl.hcu_a_ds_read_alt", 1)
     b_ds_read_alt = _int_annotation(annotations, "tl.hcu_b_ds_read_alt", 1)
+    a_lds_descriptor = annotations.get("tl.hcu_a_lds_descriptor")
+    b_lds_descriptor = annotations.get("tl.hcu_b_lds_descriptor")
     trans_a = bool(gemm_node.transA)
     trans_b = bool(gemm_node.transB)
     a_mls_trans = not trans_a
@@ -156,6 +158,8 @@ def _resolve_hcu_mls_meta(gemm_node, A, B, block_size: int, target: Target):
         mmac_lit=mmac_lit,
         a_ds_read_alt=a_ds_read_alt,
         b_ds_read_alt=b_ds_read_alt,
+        a_lds_descriptor=a_lds_descriptor,
+        b_lds_descriptor=b_lds_descriptor,
         a_mls_trans=int(a_mls_trans),
         b_mls_trans=int(b_mls_trans),
         mmac_mode=mmac_mode,
@@ -192,6 +196,8 @@ def _compute_hcu_warp_partition(gemm, thread_nums: int, target: Target, meta) ->
         bool(meta.b_mls_trans) if meta.b_from_mls else False,
         int(min_m),
         int(min_n),
+        meta.a_lds_descriptor,
+        meta.b_lds_descriptor,
     )
     m_per_warp = int(floors[0])
     n_per_warp = int(floors[1])
@@ -253,6 +259,8 @@ def _make_hcu_emitter(
         mmac_k_dim=mmac_k_dim,
         use_lit=use_lit,
         use_lts=bool(_int_annotation(annotations, "trans_c")) and target_has_mmac_lit_lts(target),
+        a_lds_descriptor=(annotations or {}).get("tl.hcu_a_lds_descriptor"),
+        b_lds_descriptor=(annotations or {}).get("tl.hcu_b_lds_descriptor"),
     )
 
 
@@ -353,8 +361,10 @@ class GemmHCUMMAC(GemmBase):
             a_interleave=int(meta.a_ds_read_alt),
         )
         out = {self.C: frag_c}
+        # MLS storage is an opaque descriptor protocol. Applying the ordinary
+        # GEMM swizzle here also swizzles leading pipeline-plane addresses.
         if _is_shared_like(self.A):
-            if meta.a_at_bn_auto_lds_strategy or meta.a_respect_layout_map:
+            if meta.a_from_mls or meta.a_at_bn_auto_lds_strategy or meta.a_respect_layout_map:
                 pass
             elif meta.a_from_async_copy_linear:
                 out[self.A] = make_linear_layout(self.A)
@@ -365,7 +375,7 @@ class GemmHCUMMAC(GemmBase):
         else:
             raise ValueError(f"Unsupported A scope for HCU gemm: {self.A.scope()}")
         if _is_shared_like(self.B):
-            if meta.b_respect_layout_map:
+            if meta.b_from_mls or meta.b_respect_layout_map:
                 pass
             elif meta.b_from_async_copy_linear:
                 out[self.B] = make_linear_layout(self.B)
@@ -794,7 +804,9 @@ class GemmHCUMMAC(GemmBase):
         )
         assert is_full_region(C_region), "Fragment output C must be a full region"
 
-        use_gemm_mls = (a_from_mls and not is_fragment(self.A)) or (b_from_mls and not is_fragment(self.B))
+        a_shared_mls = a_from_mls and _is_shared_like(self.A)
+        b_shared_mls = b_from_mls and _is_shared_like(self.B)
+        use_gemm_mls = a_shared_mls or b_shared_mls
         use_b_linear_ds_read = b_from_async_copy_linear and not is_fragment(self.B)
         if use_gemm_mls:
             element_bits = int(meta.gemm_element_bits)
@@ -806,7 +818,7 @@ class GemmHCUMMAC(GemmBase):
         if use_b_linear_ds_read:
             if b_from_mls:
                 raise ValueError("HCU gemm: B cannot be both MLS-fed and async-copy-linear")
-            if a_from_mls:
+            if a_shared_mls:
                 raise NotImplementedError("HCU gemm: A MLS + B async-copy-linear is not implemented")
             if self.trans_B:
                 raise ValueError("HCU gemm: B async-copy-linear only supports non-transposed B")
@@ -818,7 +830,7 @@ class GemmHCUMMAC(GemmBase):
             if "float16" not in b_dtype_name and "bfloat16" not in b_dtype_name:
                 raise ValueError("HCU gemm: B async-copy-linear only supports fp16/bf16")
 
-        if use_gemm_mls and a_from_mls and b_from_mls:
+        if a_shared_mls and b_shared_mls:
 
             @T.prim_func
             def _gemm_mls_mls() -> None:
@@ -831,10 +843,7 @@ class GemmHCUMMAC(GemmBase):
 
             return _Simplify(_gemm_mls_mls, inline_let=True)
 
-        elif use_gemm_mls and b_from_mls:
-            if a_from_mls:
-                raise NotImplementedError("gemm_mls_s (A mls, B r or s) not implemented")
-
+        elif b_shared_mls:
             if is_fragment(self.A):
                 assert is_full_region(A_region), "Fragment input A must be a full region"
 
@@ -861,6 +870,34 @@ class GemmHCUMMAC(GemmBase):
                 return _Simplify(_gemm_s_mls, inline_let=True)
 
             raise ValueError(f"Unsupported A scope for HCU gemm_mls: {self.A.scope()}")
+
+        elif a_shared_mls:
+            if is_fragment(self.B):
+                assert is_full_region(B_region), "Fragment input B must be a full region"
+
+                @T.prim_func
+                def _gemm_mls_r() -> None:
+                    A_local = T.alloc_local(emitter.local_elems_a(full_k=True), a_mls_local_dtype)
+                    emitter.ldmatrix_mls_a(A_local, A_region)
+                    for ki in T.serial(0, inner_k):
+                        emitter.mmac(A_local, B_buf, C_buf, ki, trans_c=mmac_trans_c, clear_accum=clear_accum)
+
+                return _Simplify(_gemm_mls_r, inline_let=True)
+
+            if _is_shared_like(self.B):
+
+                @T.prim_func
+                def _gemm_mls_s() -> None:
+                    A_local = T.alloc_local(emitter.local_elems_a(full_k=True), a_mls_local_dtype)
+                    B_local = T.alloc_local(emitter.local_elems_b(), b_dtype)
+                    emitter.ldmatrix_mls_a(A_local, A_region)
+                    for ki in T.serial(0, inner_k):
+                        emitter.ldmatrix_b(B_local, B_region, ki)
+                        emitter.mmac(A_local, B_local, C_buf, ki, trans_c=mmac_trans_c, clear_accum=clear_accum)
+
+                return _Simplify(_gemm_mls_s, inline_let=True)
+
+            raise ValueError(f"Unsupported B scope for HCU gemm_mls: {self.B.scope()}")
 
         elif use_b_linear_ds_read:
             if is_fragment(self.A):

@@ -8,6 +8,7 @@
 #include "hcu/op/ds_read_format.h"
 #include "hcu/op/gemm_partition.h"
 #include "hcu/op/mls.h"
+#include "hcu/op/tls.h"
 #include "hcu/target_utils.h"
 #include "hcu/utils/gemm_an_bt_lds_strategy.h"
 #include "hcu/utils/gemm_at_bn_lds_strategy.h"
@@ -86,8 +87,9 @@ private:
     if (const auto *call = op->value.as<CallNode>()) {
       if (call->op.as<OpNode>()) {
         Op tir_op = Downcast<Op>(call->op);
-        if (tir_op == MatrixLoad::Get() || tir_op == DsReadFormat::Get() ||
-            tir_op == Gemm::Get() || tir_op == GemmBlockScaled::Get()) {
+        if (tir_op == MatrixLoad::Get() || tir_op == TlsImg2ColLoad::Get() ||
+            tir_op == DsReadFormat::Get() || tir_op == Gemm::Get() ||
+            tir_op == GemmBlockScaled::Get()) {
           found_ = true;
           return;
         }
@@ -678,6 +680,162 @@ private:
 
   std::unordered_map<Call, int, ObjectPtrHash, ObjectPtrEqual>
       consumer_threads_;
+  std::unordered_map<Call, int, ObjectPtrHash, ObjectPtrEqual>
+      producer_threads_;
+
+  bool IsMlsDescriptorProducer(const CallNode *call) const {
+    if (call->op.same_as(TlsImg2ColLoad::Get()) ||
+        call->op.same_as(MatrixLoad::Get()))
+      return true;
+    if (!call->op.same_as(Copy::Get()))
+      return false;
+    auto copy = Downcast<Copy>(ParseOperator(GetRef<Call>(call)));
+    return IsMatrixLoadPreferredCopy(*copy.get());
+  }
+
+  Optional<MlsLdsDescriptor>
+  LookupProducerLdsDescriptor(const Buffer &buffer) const {
+    auto cached = producer_lds_descriptors_.find(buffer);
+    if (cached != producer_lds_descriptors_.end())
+      return cached->second;
+    Optional<MlsLdsDescriptor> selected;
+    bool has_tls = false;
+    for (const auto &writer : collector_->GetProducerRecords(buffer)) {
+      if (!writer.call || !IsMlsDescriptorProducer(writer.call))
+        continue;
+      const Call site = GetRef<Call>(writer.call);
+      auto threads = producer_threads_.find(site);
+      ICHECK(threads != producer_threads_.end() && threads->second > 0)
+          << "LDS descriptor producer requires a static thread domain";
+      int wm, wk, tile_mn, tile_k;
+      Optional<MlsLdsDescriptor> current;
+      const bool is_tls = writer.call->op.same_as(TlsImg2ColLoad::Get());
+      if (is_tls) {
+        const auto tls = Downcast<TlsImg2ColLoad>(ParseOperator(site));
+        int requested_mn = 0, requested_k = 0;
+        if (tls->lds_descriptor_.defined()) {
+          const auto &desc = tls->lds_descriptor_.value();
+          ICHECK(desc->trans && desc->alt == 1 && desc->physical_bits == 16)
+              << "TLS img2col requires a B16 trans=1 alt=1 LDS descriptor";
+          requested_mn = desc->tile_mn;
+          requested_k = desc->tile_k;
+          ICHECK(requested_mn > 0 && requested_k > 0);
+        }
+        const auto [mn, k] = MlsBlockDims(tls->dst, true);
+        ComputeTlsWarpPartition(mn, k, threads->second, target_,
+                                tls->src->dtype, wm, wk, tile_mn, tile_k,
+                                requested_mn, requested_k);
+        current = MakeMlsLdsDescriptor(tile_mn, tile_k, true, 1, 16);
+      } else {
+        MatrixLoad mls = writer.call->op.same_as(MatrixLoad::Get())
+                             ? Downcast<MatrixLoad>(ParseOperator(site))
+                             : MakeMatrixLoadFromCopy(
+                                   *Downcast<Copy>(ParseOperator(site)).get());
+        bool trans = true;
+        LookupSharedMlsTrans(buffer, &trans);
+        int requested_mn = 0, requested_k = 0;
+        if (mls->lds_descriptor_.defined()) {
+          const auto &desc = mls->lds_descriptor_.value();
+          ICHECK_EQ(desc->trans, trans);
+          ICHECK_EQ(desc->alt, 1);
+          ICHECK_EQ(desc->physical_bits, buffer->dtype.bits());
+          requested_mn = desc->tile_mn;
+          requested_k = desc->tile_k;
+        }
+        const auto [mn, k] = MlsBlockDims(buffer, trans);
+        ComputeMlsWarpPartition(trans, mn, k, threads->second, target_,
+                                mls->src->dtype.bits(), wm, wk, tile_mn, tile_k,
+                                buffer->dtype.bits(), requested_mn,
+                                requested_k);
+        current = MakeMlsLdsDescriptor(tile_mn, tile_k, trans, 1,
+                                       buffer->dtype.bits());
+      }
+      ICHECK(!selected.defined() ||
+             SameMlsLdsDescriptor(selected.value(), current.value()))
+          << ((has_tls && is_tls) ? "TLS producers of one LDS plane have "
+                                    "conflicting descriptors"
+                                  : "Producers of one LDS plane have "
+                                    "conflicting LDS descriptors");
+      selected = current;
+      has_tls = has_tls || is_tls;
+    }
+    producer_lds_descriptors_.emplace(buffer, selected);
+    return selected;
+  }
+
+  // Follow register-side identity relays to the actual LDS writer. Shared
+  // buffers are protocol boundaries; GEMM outputs and ordinary copies cannot
+  // inherit a source's physical descriptor. Use statement order when a
+  // fragment is reused for several successive reads.
+  Optional<MlsLdsDescriptor>
+  LookupOperandLdsDescriptor(Buffer buffer, const CallNode *before) const {
+    int order = before ? collector_->GetCallStmtOrder(before) : INT_MAX;
+    std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual> visited;
+    while (visited.insert(buffer).second) {
+      if (IsSharedBuffer(buffer))
+        return LookupProducerLdsDescriptor(buffer);
+      if (!IsFragmentBuffer(buffer))
+        return {};
+      const ProducerRecord *last = nullptr;
+      const auto records = collector_->GetProducerRecords(buffer);
+      for (const auto &record : records) {
+        if (record.stmt_order < order &&
+            (!last || record.stmt_order > last->stmt_order))
+          last = &record;
+      }
+      if (!last || !last->call)
+        return {};
+      auto producer = ParseOperator(GetRef<Call>(last->call));
+      if (const auto *ds = producer.as<DsReadFormatNode>()) {
+        auto descriptor = LookupProducerLdsDescriptor(ds->src);
+        if (!descriptor.defined())
+          return ds->lds_descriptor_;
+        const auto &desc = descriptor.value();
+        return MakeMlsLdsDescriptor(desc->tile_mn, desc->tile_k, desc->trans,
+                                    ds->alt_, desc->physical_bits);
+      }
+      const auto *copy = producer.as<CopyNode>();
+      if (!copy || !IsFragmentBuffer(copy->src) || !IsIdentityCopy(*copy))
+        return {};
+      buffer = copy->src;
+      order = last->stmt_order;
+    }
+    return {};
+  }
+
+  Map<String, ObjectRef>
+  AnnotateGemmDescriptors(const Map<String, ObjectRef> &annotations,
+                          const GemmNode *gemm,
+                          const CallNode *site = nullptr) const {
+    auto result = AnnotateGemmHcuMlsFlags(annotations, gemm, collector_);
+    for (bool feeds_a : {true, false}) {
+      auto descriptor =
+          LookupOperandLdsDescriptor(feeds_a ? gemm->a_ : gemm->b_, site);
+      if (descriptor.defined()) {
+        const char *key =
+            feeds_a ? attr::kHcuALdsDescriptor : attr::kHcuBLdsDescriptor;
+        if (auto existing = result.Get(key))
+          ICHECK(SameMlsLdsDescriptor(
+              Downcast<MlsLdsDescriptor>(existing.value()), descriptor.value()))
+              << "GEMM operand has a conflicting LDS descriptor";
+        result.Set(key, descriptor.value());
+      }
+    }
+    return result;
+  }
+
+  MlsGemmDepMeta BuildConsumerMeta(const GemmWithInput &consumer) const {
+    auto base = BuildMlsGemmDepMeta(consumer, collector_, target_);
+    auto meta = tvm::ffi::make_object<MlsGemmDepMetaNode>(*base.get());
+    auto annotations = AnnotateGemmDescriptors(
+        consumer.gemm->annotations_, consumer.gemm.get(),
+        consumer.site.defined() ? consumer.site.value().get() : nullptr);
+    if (auto desc = annotations.Get(attr::kHcuALdsDescriptor))
+      meta->a_lds_descriptor = Downcast<MlsLdsDescriptor>(desc.value());
+    if (auto desc = annotations.Get(attr::kHcuBLdsDescriptor))
+      meta->b_lds_descriptor = Downcast<MlsLdsDescriptor>(desc.value());
+    return MlsGemmDepMeta(std::move(meta));
+  }
 
   struct MnSlice {
     int axis;
@@ -713,8 +871,9 @@ private:
   Map<String, ObjectRef> ReadAnnotations(const GemmWithInput &reader) const {
     const auto &gemm = reader.gemm;
     Map<String, ObjectRef> result;
-    for (const auto &[key, value] :
-         AnnotateGemmHcuMlsFlags(gemm->annotations_, gemm.get(), collector_)) {
+    for (const auto &[key, value] : AnnotateGemmDescriptors(
+             gemm->annotations_, gemm.get(),
+             reader.site.defined() ? reader.site.value().get() : nullptr)) {
       // Keep HCU mode/layout controls; unrelated GEMM metadata is immaterial.
       const std::string name = key;
       if (name.rfind("tl.hcu", 0) == 0 || name == "tl.a_from_mls" ||
@@ -849,8 +1008,9 @@ private:
     if (cached != consumer_layouts_.end())
       return cached->second.second;
     auto node = tvm::ffi::make_object<GemmNode>(*gemm.get());
-    node->annotations_ =
-        AnnotateGemmHcuMlsFlags(gemm->annotations_, gemm.get(), collector_);
+    node->annotations_ = AnnotateGemmDescriptors(
+        gemm->annotations_, gemm.get(),
+        consumer.site.defined() ? consumer.site.value().get() : nullptr);
     node->policy_ = GemmWarpPolicy(gemm->policy_->policy_type);
     const auto query =
         tvm::ffi::Function::GetGlobal("tl.hcu.query_gemm_operand_layout");
@@ -1787,7 +1947,7 @@ private:
     return alt;
   }
 
-  bool LookupSharedMlsTrans(const Buffer &dst, bool *out_trans) {
+  bool LookupSharedMlsTrans(const Buffer &dst, bool *out_trans) const {
     auto it = shared_mls_trans_.find(dst);
     if (it != shared_mls_trans_.end()) {
       *out_trans = it->second;
@@ -2126,14 +2286,17 @@ private:
   Stmt VisitStmt_(const EvaluateNode *op) final {
     if (mode_ == Mode::kCollectThreadDomains) {
       if (const auto *call = op->value.as<CallNode>();
-          call && IsGemmTileOpCall(call)) {
+          call && (IsGemmTileOpCall(call) || IsMlsDescriptorProducer(call))) {
         Range bounds = ComputeThreadBounds(thread_var_, *analyzer_);
         const int64_t *extent = as_const_int(bounds->extent);
-        consumer_threads_.emplace(GetRef<Call>(call),
-                                  block_threads_ > 0 && extent && *extent > 0 &&
-                                          *extent <= INT_MAX
-                                      ? static_cast<int>(*extent)
-                                      : -1);
+        const int threads =
+            block_threads_ > 0 && extent && *extent > 0 && *extent <= INT_MAX
+                ? static_cast<int>(*extent)
+                : -1;
+        if (IsGemmTileOpCall(call))
+          consumer_threads_.emplace(GetRef<Call>(call), threads);
+        else
+          producer_threads_.emplace(GetRef<Call>(call), threads);
       }
       return GetRef<Stmt>(op);
     }
@@ -2162,7 +2325,7 @@ private:
         if (producer->op.same_as(Gemm::Get())) {
           auto gemm = Downcast<Gemm>(ParseOperator(GetRef<Call>(producer)));
           auto meta =
-              BuildMlsGemmDepMeta({gemm, gemm->b_}, collector_, target_);
+              BuildConsumerMeta({gemm, gemm->b_, GetRef<Call>(producer)});
           auto annotations = call->annotations;
           annotations.Set(attr::kMlsGemmDep, meta);
           annotations.Set(
@@ -2198,6 +2361,19 @@ private:
       return IRMutatorWithAnalyzer::VisitStmt_(op);
     }
 
+    if (tir_op == TlsImg2ColLoad::Get()) {
+      auto tls = Downcast<TlsImg2ColLoad>(ParseOperator(GetRef<Call>(call)));
+      bool trans = true;
+      LookupSharedMlsTrans(tls->dst, &trans);
+      ICHECK(trans) << "img2col_load requires an MLS trans=1 consumer";
+      auto annotations = call->annotations;
+      annotations.Set(attr::kMlsTrans, Integer(1));
+      annotations.Set(attr::kMlsLdsDescriptor,
+                      LookupProducerLdsDescriptor(tls->dst).value());
+      return Evaluate(
+          Call(call->dtype, call->op, call->args, annotations, call->span));
+    }
+
     if (tir_op == MatrixLoad::Get()) {
       auto mls =
           Downcast<MatrixLoad>(ParseOperator(tvm::ffi::GetRef<Call>(call)));
@@ -2206,6 +2382,8 @@ private:
       auto annotations = call->annotations;
       annotations.Set(attr::kMlsTrans,
                       IntImm(DataType::Int(32), trans ? 1 : 0));
+      if (auto descriptor = LookupProducerLdsDescriptor(mls->dst))
+        annotations.Set(attr::kMlsLdsDescriptor, descriptor.value());
       Call new_call(call->dtype, call->op, call->args, annotations, call->span);
       return Evaluate(new_call);
     }
@@ -2213,6 +2391,52 @@ private:
     if (tir_op == DsReadFormat::Get()) {
       auto ds =
           Downcast<DsReadFormat>(ParseOperator(tvm::ffi::GetRef<Call>(call)));
+      const bool from_tls = collector_->ProducerIsTlsImg2ColLoad(ds->src);
+      auto annotations = call->annotations;
+      if (from_tls) {
+        ICHECK(!ds->hcu_linear_ds_read_)
+            << "TLS img2col requires the MLS trans format reader";
+        annotations.Set(attr::kMlsTrans, Integer(1));
+        auto descriptor = LookupProducerLdsDescriptor(ds->src).value();
+        if (ds->alt_ != descriptor->alt) {
+          // gfx946's native TLS-compatible B16 trans atoms have identical
+          // physical descriptors for Alt1/Alt2. Alt2 changes the register
+          // fragment interleave, not the TLS writer or its LDS allocation.
+          // Keep this compatibility explicit rather than relaxing arbitrary
+          // producer/reader descriptor mismatches.
+          ICHECK(ds->alt_ == 2 && descriptor->alt == 1 && descriptor->trans &&
+                 descriptor->physical_bits == 16 && descriptor->tile_k == 32 &&
+                 (descriptor->tile_mn == 16 || descriptor->tile_mn == 32) &&
+                 (GetHcuArchString(target_) == "gfx946" ||
+                  GetHcuArchString(target_) == "gfx948"))
+              << "TLS reader alt conflicts with producer LDS descriptor";
+          descriptor = MakeMlsLdsDescriptor(
+              descriptor->tile_mn, descriptor->tile_k, descriptor->trans,
+              ds->alt_, descriptor->physical_bits);
+        }
+        ICHECK(!ds->lds_descriptor_.defined() ||
+               SameMlsLdsDescriptor(ds->lds_descriptor_.value(), descriptor))
+            << "TLS reader has a conflicting LDS descriptor";
+        ICHECK_EQ(ds->alt_, descriptor->alt)
+            << "TLS reader alt conflicts with producer LDS descriptor";
+        annotations.Set(attr::kMlsLdsDescriptor, descriptor);
+        ICHECK(!ds->gemm_dep_.defined() || ds->gemm_dep_.value()->trans)
+            << "TLS img2col ds_read_format requires a trans=1 GEMM consumer";
+      }
+      if (!from_tls && !ds->hcu_linear_ds_read_) {
+        if (auto descriptor = LookupProducerLdsDescriptor(ds->src)) {
+          const auto &desc = descriptor.value();
+          auto reader_descriptor =
+              MakeMlsLdsDescriptor(desc->tile_mn, desc->tile_k, desc->trans,
+                                   ds->alt_, desc->physical_bits);
+          ICHECK(!ds->lds_descriptor_.defined() ||
+                 SameMlsLdsDescriptor(ds->lds_descriptor_.value(),
+                                      reader_descriptor))
+              << "DS reader has a conflicting LDS descriptor";
+          annotations.Set(attr::kMlsLdsDescriptor, reader_descriptor);
+          annotations.Set(attr::kMlsTrans, Integer(desc->trans));
+        }
+      }
       if (ds->hcu_linear_ds_read_ && mode_ == Mode::kMaterialize &&
           (!ds->gemm_dep_.defined() ||
            ds->gemm_dep_.value()->plain_warp_m == 0)) {
@@ -2246,19 +2470,22 @@ private:
             Call(call->dtype, call->op, call->args, annotations, call->span));
       }
       if (ds->gemm_dep_.defined()) {
-        return IRMutatorWithAnalyzer::VisitStmt_(op);
+        return Evaluate(
+            Call(call->dtype, call->op, call->args, annotations, call->span));
       }
       auto gemm_with_input = PropagateToFindGemmConsumerOpWithInputAfterCall(
           ds->dst, collector_, call);
       if (gemm_with_input) {
-        auto meta = BuildMlsGemmDepMeta(*gemm_with_input, collector_, target_);
-        auto annotations = call->annotations;
+        auto meta = BuildConsumerMeta(*gemm_with_input);
+        ICHECK(!from_tls || meta->trans)
+            << "TLS img2col ds_read_format requires a trans=1 GEMM consumer";
         annotations.Set(attr::kMlsGemmDep, meta);
         Call new_call(call->dtype, call->op, call->args, annotations,
                       call->span);
         return Evaluate(new_call);
       }
-      return IRMutatorWithAnalyzer::VisitStmt_(op);
+      return Evaluate(
+          Call(call->dtype, call->op, call->args, annotations, call->span));
     }
 
     if (IsCopyLikeOp(tir_op)) {
@@ -2313,6 +2540,8 @@ private:
         auto annotations = call->annotations;
         annotations.Set(attr::kMlsTrans,
                         IntImm(DataType::Int(32), trans ? 1 : 0));
+        if (auto descriptor = LookupProducerLdsDescriptor(copy->dst))
+          annotations.Set(attr::kMlsLdsDescriptor, descriptor.value());
         if (mode_ == Mode::kCollectCandidates) {
           // An explicitly selected MatrixLoad is an HCU async producer by
           // construction.  Tell the backend-neutral pipeline planner that
@@ -2419,7 +2648,7 @@ private:
     if (tir_op.same_as(Gemm::Get()) || tir_op.same_as(GemmBlockScaled::Get())) {
       auto gemm = Downcast<Gemm>(ParseOperator(tvm::ffi::GetRef<Call>(call)));
       auto annotations =
-          AnnotateGemmHcuMlsFlags(call->annotations, gemm.get(), collector_);
+          AnnotateGemmDescriptors(call->annotations, gemm.get(), call);
       const int a_ds_read_alt = GetDsReadAlt(gemm->a_);
       if (a_ds_read_alt != 1) {
         annotations.Set(attr::kHcuADsReadAlt,
@@ -2489,8 +2718,11 @@ private:
   IterVar thread_var_;
   Mode mode_;
   std::unordered_set<Call, ObjectPtrHash, ObjectPtrEqual> selected_calls_;
-  std::unordered_map<Buffer, bool, ObjectPtrHash, ObjectPtrEqual>
+  mutable std::unordered_map<Buffer, bool, ObjectPtrHash, ObjectPtrEqual>
       shared_mls_trans_;
+  mutable std::unordered_map<Buffer, Optional<MlsLdsDescriptor>, ObjectPtrHash,
+                             ObjectPtrEqual>
+      producer_lds_descriptors_;
   std::vector<Map<Var, Layout>> annotated_layout_maps_stack_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>
       async_copy_linear_outputs_;

@@ -6,6 +6,7 @@
 #ifndef TVM_TL_OP_MLS_H_
 #define TVM_TL_OP_MLS_H_
 
+#include "hcu/utils/mls_gemm_dep.h"
 #include "op/operator.h"
 
 namespace tvm {
@@ -30,7 +31,9 @@ MatrixLoad MakeMatrixLoadFromCopy(const CopyNode &copy);
 void ComputeMlsWarpPartition(bool trans, int block_mn, int block_k,
                              int block_size, Target target, int elem_bits,
                              int &warp_mn, int &warp_k, int &mls_tile_mn,
-                             int &mls_tile_k, int requested_lds_bits = 0);
+                             int &mls_tile_k, int requested_lds_bits = 0,
+                             int requested_tile_mn = 0,
+                             int requested_tile_k = 0);
 
 /// Logical warp index base for scoped MLS: thread_bounds.min / warp_size.
 int MlsScopedWarpIdOffset(const Range &thread_bounds, Target target);
@@ -57,9 +60,14 @@ public:
   /// Per-axis policy: -1 analyze, 0 skip, 1 refresh (see MlsBoundaryMode).
   int mn_boundary;
   int k_boundary;
-  bool no_implicit_async_commit_wait_{false};
+  bool bypass_l1_{false};
+  // Resolved from the annotation or ThreadSync config when parsing the op.
+  bool no_implicit_async_commit_wait_{true};
   /// Validated by AnnotateMlsGemmDep and stored as tl.mls_trans on the call.
   bool mls_trans_{true};
+  Optional<MlsLdsDescriptor> lds_descriptor_;
+  /// Source's trailing matrix axis: -1/-2; 0 retains the automatic policy.
+  int mls_resource_axis_{0};
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.MatrixLoad", MatrixLoadNode,
                                     TileOperatorNode);
@@ -73,6 +81,9 @@ public:
         .def_ro("dst_ranges", &MatrixLoadNode::dst_ranges)
         .def_ro("mn_boundary", &MatrixLoadNode::mn_boundary)
         .def_ro("k_boundary", &MatrixLoadNode::k_boundary)
+        .def_ro("bypass_l1", &MatrixLoadNode::bypass_l1_)
+        .def_ro("mls_resource_axis", &MatrixLoadNode::mls_resource_axis_)
+        .def_ro("lds_descriptor", &MatrixLoadNode::lds_descriptor_)
         .def_ro("no_implicit_async_commit_wait",
                 &MatrixLoadNode::no_implicit_async_commit_wait_);
   }
@@ -81,6 +92,7 @@ public:
   LayoutMap InferLayout(const LayoutInferArgs &T,
                         InferLevel level) const override;
   TileOperator Clone() const override;
+  bool IsAsyncGlobalToSharedCopy() const override { return true; }
 };
 
 class MatrixLoad : public TileOperator {

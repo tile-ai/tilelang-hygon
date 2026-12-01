@@ -142,11 +142,28 @@ struct DsReadMlsPhysicalInfo {
   int element_bits;
 };
 
-DsReadMlsPhysicalInfo InferDsReadMlsPhysicalInfo(const Buffer &src, bool trans,
-                                                 int block_size,
-                                                 Target target) {
+DsReadMlsPhysicalInfo InferDsReadMlsPhysicalInfo(
+    const Buffer &src, bool trans, int block_size, Target target,
+    const Optional<MlsLdsDescriptor> &descriptor, int alt) {
   auto [lds_mn, lds_k] = MlsBlockDims(src, trans);
   DsReadMlsPhysicalInfo info{0, 0, 0, 0, src->dtype.bits()};
+  if (descriptor.defined()) {
+    const auto &desc = descriptor.value();
+    ICHECK_EQ(desc->trans, trans)
+        << "ds_read_format LDS descriptor trans conflicts with reader";
+    ICHECK_EQ(desc->alt, alt)
+        << "ds_read_format LDS descriptor alt conflicts with reader";
+    ICHECK_EQ(desc->physical_bits, src->dtype.bits())
+        << "ds_read_format LDS descriptor bitwidth conflicts with buffer";
+    ICHECK_GT(desc->tile_mn, 0);
+    ICHECK_GT(desc->tile_k, 0);
+    ICHECK_EQ(lds_mn % desc->tile_mn, 0);
+    ICHECK_EQ(lds_k % desc->tile_k, 0);
+    info.tile_mn = desc->tile_mn;
+    info.tile_k = desc->tile_k;
+    info.element_bits = desc->physical_bits;
+    return info;
+  }
   const bool fp4 = src->dtype.is_float4();
   const int requested_lds_bits = src->dtype.bits();
   ComputeMlsWarpPartition(
@@ -177,7 +194,8 @@ LayoutMap InferLayoutWithGemmDep(const DsReadFormatNode *self,
         *policy.get(), meta->gemm_m, meta->gemm_n, meta->gemm_k,
         meta->gemm_k_pack, element_bits, block_size, T.target, meta->a_from_mls,
         meta->b_from_mls, a_mls_trans, b_mls_trans, meta->min_m_per_warp,
-        meta->min_n_per_warp, meta->gemm_mmac_k);
+        meta->min_n_per_warp, meta->gemm_mmac_k, meta->a_lds_descriptor,
+        meta->b_lds_descriptor);
   }
   int warp_m = policy->m_warp;
   int warp_n = policy->n_warp;
@@ -266,6 +284,15 @@ DsReadFormat::DsReadFormat(Array<PrimExpr> args,
   ICHECK(node->alt_ == 1 || node->alt_ == 2 || node->alt_ == 4)
       << "ds_read_format alt must be 1, 2, or 4, got " << node->alt_;
   node->gemm_dep_ = GetMlsGemmDepFromAnnotations(annotations);
+  node->lds_descriptor_ = GetMlsLdsDescriptorFromAnnotations(annotations);
+  if (auto trans = GetMlsTransFromAnnotations(annotations)) {
+    node->has_mls_trans_ = true;
+    node->mls_trans_ = trans.value();
+    ICHECK(!node->gemm_dep_.defined() ||
+           node->gemm_dep_.value()->trans == node->mls_trans_)
+        << "ds_read_format producer trans contract conflicts with GEMM "
+           "consumer";
+  }
   if (auto value = annotations.Get(attr::kHcuLinearDsRead)) {
     const auto *imm = value.value().as<IntImmNode>();
     ICHECK(imm) << attr::kHcuLinearDsRead << " must be IntImm";
@@ -293,12 +320,12 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
   if (gemm_dep_.defined()) {
     result = InferLayoutWithGemmDep(this, gemm_dep_.get(), T);
   } else {
-    const bool trans = true;
+    const bool trans = has_mls_trans_ ? mls_trans_ : true;
     int64_t block_mn = *as_const_int(dst->shape[0]);
     int64_t block_k = *as_const_int(dst->shape[1]);
     int block_size = static_cast<int>(*as_const_int(T.thread_bounds->extent));
-    DsReadMlsPhysicalInfo info =
-        InferDsReadMlsPhysicalInfo(src, trans, block_size, T.target);
+    DsReadMlsPhysicalInfo info = InferDsReadMlsPhysicalInfo(
+        src, trans, block_size, T.target, lds_descriptor_, alt_);
     const int alt = alt_;
     int read_tile_mn, read_tile_k;
     GetReadTileFromMlsTile(trans, info.tile_mn, info.tile_k, alt,
@@ -340,7 +367,7 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
 
   int block_size = static_cast<int>(*as_const_int(T.thread_bounds->extent));
   int warp_id_offset = MlsScopedWarpIdOffset(T.thread_bounds, T.target);
-  bool ds_trans = true;
+  bool ds_trans = has_mls_trans_ ? mls_trans_ : true;
   if (gemm_dep_.defined()) {
     ds_trans = gemm_dep_.get()->trans;
   }
@@ -420,7 +447,7 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
           meta->gemm_k_pack, dst->dtype.bits(), block_size, T.target,
           meta->a_from_mls, meta->b_from_mls, !meta->gemm_trans_a,
           meta->gemm_trans_b, meta->min_m_per_warp, meta->min_n_per_warp,
-          meta->gemm_mmac_k);
+          meta->gemm_mmac_k, meta->a_lds_descriptor, meta->b_lds_descriptor);
     }
     int warp_mn = feeds_a ? policy->m_warp : policy->n_warp;
     int warp_k = policy->k_warp;
@@ -605,8 +632,8 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   int w_mn = 0;
   int w_k = 0;
   // Mls tile / LdsDesc must follow the *full* LDS write shape.
-  DsReadMlsPhysicalInfo info =
-      InferDsReadMlsPhysicalInfo(src, ds_trans, block_size, T.target);
+  DsReadMlsPhysicalInfo info = InferDsReadMlsPhysicalInfo(
+      src, ds_trans, block_size, T.target, lds_descriptor_, alt_);
   tile_mn = info.tile_mn;
   tile_k = info.tile_k;
   const int lds_physical_bits = info.element_bits;
@@ -651,7 +678,8 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
         *policy.get(), meta->gemm_m, meta->gemm_n, meta->gemm_k,
         meta->gemm_k_pack, reg_bits, block_size, T.target, meta->a_from_mls,
         meta->b_from_mls, a_mls_trans, b_mls_trans, meta->min_m_per_warp,
-        meta->min_n_per_warp, meta->gemm_mmac_k);
+        meta->min_n_per_warp, meta->gemm_mmac_k, meta->a_lds_descriptor,
+        meta->b_lds_descriptor);
     int warp_m = policy->m_warp;
     int warp_n = policy->n_warp;
     int warp_k_part = policy->k_warp;

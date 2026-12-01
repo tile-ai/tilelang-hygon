@@ -66,7 +66,16 @@ def mls_full_and_read_mn_k(
     return lds_mn, lds_k, read_mn, read_k, origin_mn, origin_k
 
 
-def retrieve_mls_lds_base_ptr(src: tirx.Buffer | tirx.BufferLoad | tirx.BufferRegion, access_type: str = "r"):
+def retrieve_mls_lds_base_ptr(
+    src: tirx.Buffer | tirx.BufferLoad | tirx.BufferRegion,
+    access_type: str = "r",
+    *,
+    tile_mn: int,
+    tile_k: int,
+    mls_trans: bool,
+    target: Target,
+    lds_bits: int,
+):
     """Pointer to full LDS base (+ leading-dim offset only). Last-2 slice mins are NOT applied."""
     from tilelang.language.utils import get_buffer_region_from_load
     from tilelang.utils.language import retrieve_ptr
@@ -83,6 +92,12 @@ def retrieve_mls_lds_base_ptr(src: tirx.Buffer | tirx.BufferLoad | tirx.BufferRe
             raise ValueError(f"cannot derive BufferRegion from {src}")
     else:
         raise TypeError(f"Unsupported mls src type: {type(src)}")
+
+    # Software-pipeline planes use the producer descriptor's physical
+    # footprint, which can exceed the logical MN*K shape (4KB slot gaps).
+    packed_access = _ffi_api.GetMlsPackedLeadingAccess(region.buffer, region.region, tile_mn, tile_k, mls_trans, target, lds_bits)
+    if packed_access is not None:
+        return region.buffer.access_ptr(access_type, offset=packed_access[0], extent=packed_access[1])
 
     ranges = []
     n = len(region.region)

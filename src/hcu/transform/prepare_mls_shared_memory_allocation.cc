@@ -52,15 +52,18 @@ private:
 
   void VisitStmt_(const EvaluateNode *op) final {
     const auto *call = op->value.as<CallNode>();
-    if (call == nullptr || !IsMlsLoadTileExternCall(call)) {
+    if (call == nullptr ||
+        (!IsMlsLoadTileExternCall(call) && !IsTlsImg2ColLoadExternCall(call))) {
       return StmtExprVisitor::VisitStmt_(op);
     }
 
-    ICHECK(call->args.size() == 8U || call->args.size() == 9U)
+    ICHECK(IsTlsImg2ColLoadExternCall(call) || call->args.size() == 8U ||
+           call->args.size() == 9U)
         << "mls_load_tile extern expects symbol, src, stride, mn_len, k_len, "
            "mn_base, k_base, dst[, warp_id_offset]";
 
-    const PrimExpr &dst_ptr_expr = call->args[7];
+    const PrimExpr &dst_ptr_expr =
+        call->args[IsTlsImg2ColLoadExternCall(call) ? 2 : 7];
     const auto *dst_ptr_call = dst_ptr_expr.as<CallNode>();
     if (dst_ptr_call == nullptr ||
         !dst_ptr_call->op.same_as(builtin::tvm_access_ptr()) ||

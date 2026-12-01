@@ -152,6 +152,12 @@ void BufferRegionCollector::HandleTileOp(const TileOperator &tile_op) {
   AccessRegions access = tile_op->GetAccessRegions();
   reads_.insert(reads_.end(), access.reads.begin(), access.reads.end());
   writes_.insert(writes_.end(), access.writes.begin(), access.writes.end());
+  if (tile_op->IsAsyncGlobalToSharedCopy()) {
+    is_global_copy_pattern_ = true;
+    // Explicit async operations need no promotion hint to remain async.
+    has_async_copy_promotion_annotation_ = true;
+    return;
+  }
   if (const auto *copy = tile_op.as<CopyNode>()) {
     if (IsGlobalLikeBuffer(copy->src) && IsSharedBuffer(copy->dst)) {
       is_global_copy_pattern_ = true;
@@ -594,7 +600,8 @@ public:
         }
         return;
       }
-      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
+      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>() ||
+          tile_op->IsAsyncGlobalToSharedCopy()) {
         saw_copy = true;
       } else {
         saw_non_copy_tile_op = true;
@@ -619,7 +626,8 @@ public:
       if (!tile_op.defined()) {
         return;
       }
-      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
+      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>() ||
+          tile_op->IsAsyncGlobalToSharedCopy()) {
         if (copy_tile_op.defined()) {
           saw_multiple_copy_ops = true;
           copy_tile_op = Optional<TileOperator>();
@@ -654,6 +662,10 @@ public:
 
     auto copy_tile_op = GetSinglePureCopyTileOp(stmt);
     if (!copy_tile_op.defined()) {
+      return;
+    }
+    if (copy_tile_op.value()->IsAsyncGlobalToSharedCopy()) {
+      pinfo->copy_stage = true;
       return;
     }
 

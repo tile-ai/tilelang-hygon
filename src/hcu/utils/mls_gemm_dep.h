@@ -20,8 +20,11 @@ namespace tl {
 namespace attr {
 static constexpr const char *kMlsGemmDep = "tl.mls_gemm_dep";
 static constexpr const char *kMlsTrans = "tl.mls_trans";
+static constexpr const char *kMlsLdsDescriptor = "tl.mls_lds_descriptor";
 static constexpr const char *kHcuAFromMls = "tl.a_from_mls";
 static constexpr const char *kHcuBFromMls = "tl.b_from_mls";
+static constexpr const char *kHcuALdsDescriptor = "tl.hcu_a_lds_descriptor";
+static constexpr const char *kHcuBLdsDescriptor = "tl.hcu_b_lds_descriptor";
 static constexpr const char *kHcuARespectLayoutMap =
     "tl.hcu_a_respect_layout_map";
 static constexpr const char *kHcuBRespectLayoutMap =
@@ -37,6 +40,42 @@ static constexpr const char *kHcuDsReadAlt = "tl.hcu_ds_read_alt";
 static constexpr const char *kHcuLinearDsRead = "tl.hcu_linear_ds_read";
 static constexpr const char *kHcuLayoutDsRead = "tl.hcu_layout_ds_read";
 } // namespace attr
+
+// Physical producer protocol, independent of the reader's GEMM partition.
+// The full plane shape and target come from the buffer and compilation scope.
+class MlsLdsDescriptorNode : public Object {
+public:
+  int tile_mn{0};
+  int tile_k{0};
+  bool trans{true};
+  int alt{1};
+  int physical_bits{16};
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.MlsLdsDescriptor", MlsLdsDescriptorNode,
+                                    Object);
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<MlsLdsDescriptorNode>()
+        .def_ro("tile_mn", &MlsLdsDescriptorNode::tile_mn)
+        .def_ro("tile_k", &MlsLdsDescriptorNode::tile_k)
+        .def_ro("trans", &MlsLdsDescriptorNode::trans)
+        .def_ro("alt", &MlsLdsDescriptorNode::alt)
+        .def_ro("physical_bits", &MlsLdsDescriptorNode::physical_bits);
+  }
+};
+
+class MlsLdsDescriptor : public ObjectRef {
+public:
+  explicit MlsLdsDescriptor(ObjectPtr<MlsLdsDescriptorNode> ptr)
+      : ObjectRef(std::move(ptr)) {}
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(MlsLdsDescriptor, ObjectRef,
+                                                MlsLdsDescriptorNode);
+};
+
+MlsLdsDescriptor MakeMlsLdsDescriptor(int tile_mn, int tile_k, bool trans,
+                                      int alt, int physical_bits);
+Optional<MlsLdsDescriptor>
+GetMlsLdsDescriptorFromAnnotations(const Map<String, ObjectRef> &annotations);
+bool SameMlsLdsDescriptor(const MlsLdsDescriptor &a, const MlsLdsDescriptor &b);
 
 /*!
  * \brief Minimal GEMM-side facts needed by ds_read_format InferLayout/Lower.
@@ -64,6 +103,8 @@ public:
   bool gemm_trans_b{false};
   bool a_from_mls{false};
   bool b_from_mls{false};
+  Optional<MlsLdsDescriptor> a_lds_descriptor;
+  Optional<MlsLdsDescriptor> b_lds_descriptor;
   int gemm_policy{0};
   // Blockscaled ScaleFormat MN-atom floors; set by AnnotateScaleGemmDep.
   int min_m_per_warp{0};
@@ -90,6 +131,8 @@ public:
         .def_ro("gemm_trans_b", &MlsGemmDepMetaNode::gemm_trans_b)
         .def_ro("a_from_mls", &MlsGemmDepMetaNode::a_from_mls)
         .def_ro("b_from_mls", &MlsGemmDepMetaNode::b_from_mls)
+        .def_ro("a_lds_descriptor", &MlsGemmDepMetaNode::a_lds_descriptor)
+        .def_ro("b_lds_descriptor", &MlsGemmDepMetaNode::b_lds_descriptor)
         .def_ro("gemm_policy", &MlsGemmDepMetaNode::gemm_policy)
         .def_ro("min_m_per_warp", &MlsGemmDepMetaNode::min_m_per_warp)
         .def_ro("min_n_per_warp", &MlsGemmDepMetaNode::min_n_per_warp);

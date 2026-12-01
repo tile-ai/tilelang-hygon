@@ -39,6 +39,11 @@ def InsertScaleBufferSync():
     return _ffi_api.InsertScaleBufferSync()  # type: ignore
 
 
+def InjectAsyncCopyWait():
+    """Wait for standalone/stage0 async copies before shared-memory use."""
+    return _ffi_api.InjectAsyncCopyWait()
+
+
 def AllocateScaleBuffer():
     """Plan and rewrite HCU scale-buffer row allocations."""
     return _ffi_api.AllocateScaleBuffer()  # type: ignore
@@ -57,6 +62,11 @@ def InsertMlsWaitcnt():
 def HoistMlsResource():
     """Hoist HCU MLS resource setup before codegen."""
     return _ffi_api.HoistMlsResource()  # type: ignore
+
+
+def HoistTlsResource():
+    """Hoist TLS tensor/sampler state within invariant producer scopes."""
+    return _ffi_api.HoistTlsResource()  # type: ignore
 
 
 def ResolveHcuEBarrier():
@@ -137,10 +147,12 @@ __all__ = (
     "AnnotateScaleGemmDep",
     "PlanScaleBufferLayout",
     "InsertScaleBufferSync",
+    "InjectAsyncCopyWait",
     "AllocateScaleBuffer",
     "PrepareMlsSharedMemoryAllocation",
     "InsertMlsWaitcnt",
     "HoistMlsResource",
+    "HoistTlsResource",
     "ResolveHcuEBarrier",
     "LowerAndValidateHcuWdra",
     "LowerHcuBlockAnnotations",

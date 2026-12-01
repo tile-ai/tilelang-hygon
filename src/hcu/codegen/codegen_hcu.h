@@ -214,6 +214,8 @@ private:
   bool enable_scaled_cast_{false};
   // whether need gemm_mls.h (when gemm uses MLS or matrix_load exists)
   bool enable_gemm_mls_{false};
+  // whether need tls_img2col.hpp for one-shot or hoisted TLS loads
+  bool enable_tls_{false};
   // whether need tilelang_ds_read_format.hpp for layout-aware ds_read_m32x16
   bool enable_ds_read_vector_{false};
   // whether need scale_buffer.hpp (ds_scale_copy / mmac_scale_fp4)

@@ -6,6 +6,66 @@ import torch
 import pytest
 
 
+@pytest.mark.parametrize("output_first", [False, True])
+@pytest.mark.parametrize("stride,dilation", [(1, 1), (2, 2)])
+@pytest.mark.parametrize("deserialized_shapes", [False, True])
+@pytest.mark.parametrize("flatten", [False, True])
+def test_cython_output_shape_arithmetic(output_first, stride, dilation, deserialized_shapes, flatten, monkeypatch):
+    """The same wrapper allocates derived 2D/4D shapes for multiple NHW inputs."""
+    from tilelang.engine.param import KernelParam
+    from tilelang.jit.adapter.cython.adapter import CythonKernelAdapter, CythonKernelWrapper
+
+    tirx = tvm.tirx
+    n, h, w = (tirx.Var(name, "int32") for name in ("n", "h", "w"))
+    oh, ow = (h - dilation * 2 + 1) // stride + 1, (w - dilation * 2 + 1) // stride + 1
+    output_shape = (n * oh * ow, 16) if flatten else (n, oh, ow, 16)
+    source = tirx.decl_buffer((n, h, w, 32), "float32", name="source")
+    output = tirx.decl_buffer(output_shape, "float32", name="output")
+    buffers = [output, source] if output_first else [source, output]
+    func = tirx.PrimFunc([buf.data for buf in buffers], tirx.Evaluate(0), buffer_map={buf.data: buf for buf in buffers})
+    adapter = CythonKernelAdapter.__new__(CythonKernelAdapter)
+    adapter.ir_module = tvm.IRModule({"main": func})
+    adapter.result_idx = [0 if output_first else 1]
+    adapter.target = tvm.target.Target("c")
+    params = [KernelParam.from_buffer(buf) for buf in buffers]
+    if deserialized_shapes:
+        replacements = {var: tirx.Var(var.name, var.dtype) for var in (n, h, w)}
+        for param in params:
+            param.shape = [
+                tirx.stmt_functor.substitute(extent, replacements) if isinstance(extent, tirx.PrimExpr) else extent
+                for extent in param.shape
+            ]
+
+    class CaptureLibrary:
+        def call(self, *args):
+            self.dimensions = [arg.value for arg in args[2:-1]]
+            return 0
+
+    lib = CaptureLibrary()
+    wrapper = CythonKernelWrapper(adapter.result_idx, params, lib)
+    wrapper.set_dynamic_symbolic_map(adapter._process_dynamic_symbolic())
+    wrapper.set_dynamic_symbolic_sources(adapter._process_dynamic_symbolic_sources())
+    wrapper.set_ptr_map(adapter._process_ptr_map())
+    wrapper.set_buffer_dtype_map(adapter._process_buffer_dtype())
+    wrapper.set_buffer_device_map(adapter._process_buffer_device())
+    shapes, strides, contiguous = adapter._process_static_buffer_infos()
+    wrapper.set_static_shape_map(shapes)
+    wrapper.set_static_strides_map(strides)
+    wrapper.set_static_contiguous_list(contiguous)
+
+    def unexpected_substitution(*args, **kwargs):
+        pytest.fail("Common output shape arithmetic must not invoke TIR substitution at runtime.")
+
+    monkeypatch.setattr(tirx.stmt_functor, "substitute", unexpected_substitution)
+    for batch, height, width in ((1, 8, 32), (2, 16, 24)):
+        result = wrapper.forward([torch.empty(batch, height, width, 32)], stream=0)
+        expected_h = (height - dilation * 2 + 1) // stride + 1
+        expected_w = (width - dilation * 2 + 1) // stride + 1
+        expected = (batch * expected_h * expected_w, 16) if flatten else (batch, expected_h, expected_w, 16)
+        assert result.shape == expected
+        assert lib.dimensions == [batch, height, width]
+
+
 @pytest.mark.parametrize("present", [(True, True), (True, False), (False, True), (False, False)])
 def test_cython_dynamic_symbol_shared_by_shape_and_stride(present):
     """Each non-null carrier must retain whether it supplies a shape or stride."""
