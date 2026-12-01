@@ -6,7 +6,8 @@
  *  0 = skip filter (caller contract)
  *  1 = always refresh (caller contract)
  *
- * Template args after optional DstBits are (k_mode, mn_mode).
+ * Template args after optional DstBits are
+ * (k_mode, mn_mode[, bypass_l1[, resource_axis]]).
  */
 
 #ifndef TVM_TL_HCU_UTILS_MLS_BOUNDARY_H_
@@ -71,6 +72,27 @@ inline size_t MlsLoadTileBoundaryIndex(const std::vector<std::string> &args) {
 
 inline bool MlsLoadTileHasDstBits(const std::vector<std::string> &args) {
   return MlsLoadTileBoundaryIndex(args) == 9;
+}
+
+inline bool MlsParseBypassL1(const std::vector<std::string> &args) {
+  const size_t idx = MlsLoadTileBoundaryIndex(args) + 2;
+  if (args.size() <= idx)
+    return false;
+  ICHECK(args[idx] == "true" || args[idx] == "false" || args[idx] == "0" ||
+         args[idx] == "1")
+      << "invalid MLS bypass_l1 policy: " << args[idx];
+  return args[idx] == "true" || args[idx] == "1";
+}
+
+inline std::string MlsParseResourceAxis(const std::vector<std::string> &args) {
+  const size_t idx = MlsLoadTileBoundaryIndex(args) + 3;
+  if (args.size() <= idx)
+    return "auto_select";
+  const std::string prefix = "tl::mls::mls_resource_axis::";
+  ICHECK(args[idx] == prefix + "auto_select" || args[idx] == prefix + "mn" ||
+         args[idx] == prefix + "k")
+      << "invalid MLS resource axis: " << args[idx];
+  return args[idx].substr(prefix.size());
 }
 
 inline MlsBoundaryMode MlsParseModeToken(const std::string &s) {

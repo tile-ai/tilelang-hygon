@@ -53,6 +53,9 @@ def HCUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # fragment.
     mod = tilelang.hcu.transform.MaterializeRegisterPipelineStages()(mod)
     mod = tilelang.transform.InjectSoftwarePipeline()(mod)
+    # Pipelines own their groups; standalone/stage0 async loads retain per-op
+    # commits and need a wait before LDS consumption. ThreadSync adds barriers.
+    mod = tilelang.hcu.transform.InjectAsyncCopyWait()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.hcu.transform.PlanScaleBufferLayout()(mod)
     # MatrixLoad producers use the pipeline async-group path. Keep the legacy
@@ -111,6 +114,7 @@ def HCUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MergeSharedMemoryAllocations(enable_aggressive_merge=enable_aggressive_merge, disable_reuse=disable_reuse)(mod)
 
     mod = tilelang.hcu.transform.HoistMlsResource()(mod)
+    mod = tilelang.hcu.transform.HoistTlsResource()(mod)
     mod = tilelang.hcu.transform.MarkFencePlannerOwnership()(mod)
     mod = tilelang.transform.ThreadSync("shared")(mod)
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)

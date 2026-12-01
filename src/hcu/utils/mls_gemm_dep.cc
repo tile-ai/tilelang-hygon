@@ -15,6 +15,34 @@ namespace tl {
 
 using namespace tirx;
 
+MlsLdsDescriptor MakeMlsLdsDescriptor(int tile_mn, int tile_k, bool trans,
+                                      int alt, int physical_bits) {
+  ICHECK(tile_mn > 0 && tile_k > 0 && physical_bits > 0);
+  ICHECK(alt == 1 || alt == 2 || alt == 4);
+  auto node = tvm::ffi::make_object<MlsLdsDescriptorNode>();
+  node->tile_mn = tile_mn;
+  node->tile_k = tile_k;
+  node->trans = trans;
+  node->alt = alt;
+  node->physical_bits = physical_bits;
+  return MlsLdsDescriptor(std::move(node));
+}
+
+Optional<MlsLdsDescriptor>
+GetMlsLdsDescriptorFromAnnotations(const Map<String, ObjectRef> &annotations) {
+  auto value = annotations.Get(attr::kMlsLdsDescriptor);
+  if (!value)
+    return {};
+  return Downcast<MlsLdsDescriptor>(value.value());
+}
+
+bool SameMlsLdsDescriptor(const MlsLdsDescriptor &a,
+                          const MlsLdsDescriptor &b) {
+  return a->tile_mn == b->tile_mn && a->tile_k == b->tile_k &&
+         a->trans == b->trans && a->alt == b->alt &&
+         a->physical_bits == b->physical_bits;
+}
+
 MlsGemmDepMeta BuildMlsGemmDepMeta(const GemmWithInput &gwi,
                                    const PropagationTirCollector *collector,
                                    Target target) {
@@ -164,7 +192,12 @@ GetMlsTransFromAnnotations(const Map<String, ObjectRef> &annotations) {
   return Optional<bool>();
 }
 
-TVM_FFI_STATIC_INIT_BLOCK() { MlsGemmDepMetaNode::RegisterReflection(); }
+TVM_FFI_STATIC_INIT_BLOCK() {
+  MlsGemmDepMetaNode::RegisterReflection();
+  MlsLdsDescriptorNode::RegisterReflection();
+  tvm::ffi::reflection::GlobalDef().def("tl.MakeMlsLdsDescriptor",
+                                        MakeMlsLdsDescriptor);
+}
 
 } // namespace tl
 } // namespace tvm

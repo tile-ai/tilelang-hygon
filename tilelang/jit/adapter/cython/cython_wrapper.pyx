@@ -6,6 +6,7 @@ import ctypes
 from libc.stdint cimport int64_t, uintptr_t
 from libc.stdlib cimport malloc, free
 from tvm import tirx
+from tilelang.jit.adapter.output_shape import compile_shape_expression
 
 
 cdef class CythonKernelWrapper:
@@ -55,6 +56,10 @@ cdef class CythonKernelWrapper:
 
     def set_dynamic_symbolic_map(self, dynamic_symbolic_map):
         self.dynamic_symbolic_map = dynamic_symbolic_map
+        for output_index in self.result_idx:
+            for dimension, extent in enumerate(self.param_shapes[output_index]):
+                if isinstance(extent, tirx.PrimExpr) and not isinstance(extent, tirx.Var):
+                    self.param_shapes[output_index][dimension] = compile_shape_expression(extent, dynamic_symbolic_map)
         return self
 
     def set_dynamic_symbolic_sources(self, dynamic_symbolic_sources):
@@ -223,6 +228,8 @@ cdef class CythonKernelWrapper:
                                     shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx] * stride_scale)
                                 else:
                                     shape.append(tensor_list[ref_tensor_idx].stride(ref_shape_idx) * stride_scale)
+                    elif callable(s):
+                        shape.append(s(tensor_list))
                     else:  # Already converted to Python int during initialization
                         shape.append(s)
 

@@ -9,7 +9,12 @@ from tvm import tirx
 from tilelang._typing import BufferLikeType
 from tilelang.language.copy_op import copy as _common_copy
 from tilelang.language.common import get_let_value, has_let_value
-from tilelang.language.utils import buffer_load_to_tile_region, buffer_region_to_tile_region, get_buffer_region_from_load
+from tilelang.language.utils import (
+    _normalize_annotations,
+    buffer_load_to_tile_region,
+    buffer_region_to_tile_region,
+    get_buffer_region_from_load,
+)
 from tilelang.utils.language import is_fragment, is_global, is_scale_buffer, is_shared, legalize_pairwise_extents, to_buffer_region
 
 from .scale_view import ScaleView
@@ -100,9 +105,35 @@ def _boundary_modes(boundary):
     return tuple(-1 if value is None else int(bool(value)) for value in boundary)
 
 
-def matrix_load(src, dst, boundary: tuple[bool | None, bool | None] | None = None, *, annotations: dict | None = None):
-    """Load a logical matrix tile from global memory to HCU MLS shared memory."""
+def matrix_load(
+    src,
+    dst,
+    boundary: tuple[bool | None, bool | None] | None = None,
+    *,
+    bypass_l1: bool = False,
+    annotations: dict | None = None,
+):
+    """Load a logical matrix tile from global memory to HCU MLS shared memory.
 
+    Standalone loads commit their own async group. With ThreadSync enabled,
+    the compiler inserts waits before shared-memory consumption and supplies
+    the required barriers. Disabling ThreadSync leaves waits and barriers to
+    the caller. Software pipelines own paired
+    commit/wait operations regardless of ThreadSync. An explicit
+    ``no_implicit_async_commit_wait`` annotation overrides the default.
+
+    ``bypass_l1`` is a compile-time cache policy supported on gfx946/gfx948.
+    It does not change the LDS layout, bounds policy or async-group ownership.
+
+    ``annotations={"tl.mls_resource_axis": -1}`` overrides the resource cache
+    axis using the source matrix's trailing dimensions: ``-1`` is the innermost
+    axis and ``-2`` the other matrix axis. Omit it to retain the compiler's
+    loop-aware policy. This affects descriptor/address caching,
+    including one-shot lowering, without changing wave partition or LDS layout.
+    """
+
+    if not isinstance(bypass_l1, bool):
+        raise TypeError("bypass_l1 must be a compile-time bool")
     dst_buffer = _buffer(dst)
     if dst_buffer is None or not is_shared(dst_buffer):
         raise ValueError("matrix_load destination must be a shared buffer")
@@ -123,7 +154,232 @@ def matrix_load(src, dst, boundary: tuple[bool | None, bool | None] | None = Non
         _region(dst, "w", list(dst_extent)),
         tirx.IntImm("int32", mn_mode),
         tirx.IntImm("int32", k_mode),
-        annotations=annotations,
+        tirx.IntImm("int32", int(bypass_l1)),
+        annotations=_normalize_annotations(annotations),
+    )
+
+
+def _validate_img2col_dst_k(ic, dst_k, sample_num=1):
+    """Validate the declared padded K without resizing any user buffer."""
+    if isinstance(sample_num, bool) or not isinstance(sample_num, (int, tirx.IntImm)):
+        raise ValueError("img2col_load sample_num must be a positive compile-time integer")
+    sample_num = int(sample_num)
+    if sample_num <= 0:
+        raise ValueError("img2col_load sample_num must be a positive compile-time integer")
+    if not isinstance(dst_k, (int, tirx.IntImm)):
+        return  # Static shapes are also checked by the TIR lowering.
+    total_k = int(dst_k)
+    if total_k > 0 and total_k % sample_num == 0:
+        per_sample_k = total_k // sample_num
+        if per_sample_k >= 32 and per_sample_k % 32 == 0:
+            return
+    raise ValueError(
+        f"img2col_load B16: IC={ic}, sample_num={sample_num}, destination K={total_k}. "
+        "Each sample requires a positive multiple of 32 K slots, including channel padding. "
+        f"Use destination K=32*sample_num={32 * sample_num} or a larger multiple, "
+        "with matching fragment and GEMM K. Keep the input's real IC; "
+        "pad weight channels within each sample to the same K span."
+    )
+
+
+def _validate_tls_sample_window(sample_idx, sample_num, filter_size):
+    if int(sample_num) > filter_size * filter_size:
+        raise ValueError("TLS sample_num exceeds the filter's sample count")
+    if isinstance(sample_idx, (int, tirx.IntImm)) and not 0 <= int(sample_idx) <= filter_size * filter_size - int(sample_num):
+        raise ValueError("TLS sample_idx + sample_num must stay within the filter window")
+
+
+def img2col_load(
+    src,
+    dst,
+    *,
+    output_coord: tuple = (0, 0, 0),
+    coffset=0,
+    stride: int = 1,
+    dilation: int = 1,
+    padding: int = 1,
+    filter_size: int = 3,
+    sample_idx: int = 0,
+    sample_num: int = 1,
+    check_bounds: bool | None = None,
+    bypass_l1: bool = False,
+    annotations: dict | None = None,
+):
+    """Load an NHWC B16 convolution tile through HCU TLS img2col.
+
+    The contiguous NHWC source supplies ``N,H,W,C``. ``output_coord`` is
+    ``(ox, oy, on)`` and may contain block indices. ``coffset`` selects a
+    32-channel group and may contain a loop index. ``sample_idx`` selects a
+    row-major filter tap; ``sample_num`` consecutive taps share the destination
+    K evenly. Each sample's K span must be a positive multiple of 32, with
+    channel padding included. K is sample-major, channel-minor. The input
+    retains its real C; shared/fragment/GEMM must declare the padded total K.
+    The complete destination is covered by native single-sample 16/32-pixel
+    by 32-channel requests. A uniform dynamic tap selects an immediate case.
+    Square filters of size 1, 3, 5 or 7 are supported.
+    N/H/W may be dynamic; each runtime extent must be in [1, 65535] and
+    produce a nonempty output. IC remains static. Dynamic dimensions are
+    packed into the wave-uniform resource during hoisted setup.
+
+    The destination may feed ``gemm`` directly as its shared A operand, or
+    feed ``ds_read_format`` followed by fragment GEMM. Both readers use the
+    producer's selected LDS descriptor, including when their wave count
+    differs from the load's wave count.
+
+    Coordinates, ``coffset`` and ``sample_idx`` must be uniform within each
+    wave. The TLS template scalarizes them before descriptor calculations.
+    The producer thread extent must be a positive multiple of the wave size.
+
+    ``bypass_l1`` is a compile-time cache policy, independent of bounds,
+    LDS layout and async groups. It defaults to False. BPS requires gfx948/B1
+    and uses its typed builtin operand. gfx946 does not support BPS and
+    rejects True during lowering. BPS numerical validation on gfx948/B1 is
+    independent of the non-BPS gfx946 tests.
+
+    With ``check_bounds=None`` the compiler retains hardware zero fill unless
+    it proves the complete load is in bounds. ``True`` forces zero fill and
+    ``False`` asserts spatial accesses are valid. Channel padding still
+    retains zero fill. Dynamic sample indices must keep the entire requested
+    sample window within the filter. A compile-time proof of that window
+    removes its runtime range guard, independently of ``check_bounds``;
+    dynamic taps still dispatch to ISA-immediate instruction cases.
+
+    Async group defaults follow ``matrix_load``: standalone loads commit their
+    own group; ThreadSync-enabled kernels receive consumption waits/barriers.
+    Disabling ThreadSync requires a caller-supplied wait/barrier. Managed
+    pipelines own the groups.
+    ``annotations={"no_implicit_async_commit_wait": 1}`` disables the default
+    per-op commit for a manually grouped schedule, as with ``matrix_load``.
+    """
+    if len(output_coord) != 3:
+        raise ValueError("output_coord must be (ox, oy, on)")
+    if check_bounds is not None and not isinstance(check_bounds, bool):
+        raise TypeError("check_bounds must be None or bool")
+    if not isinstance(bypass_l1, bool):
+        raise TypeError("bypass_l1 must be a compile-time bool")
+    src_buffer = _buffer(src)
+    if src_buffer is None or not is_global(src_buffer) or len(src_buffer.shape) != 4:
+        raise ValueError("img2col_load source must be a rank-4 NHWC global buffer")
+    dst_buffer = _buffer(dst)
+    if dst_buffer is None or not is_shared(dst_buffer):
+        raise ValueError("img2col_load destination must be shared")
+    extent = _extent(dst)
+    if extent is None or len(extent) < 2:
+        raise ValueError("img2col_load destination must have a 2D matrix tile")
+    _validate_img2col_dst_k(src_buffer.shape[-1], extent[-1], sample_num)
+    if extent[-2] < 16:
+        raise ValueError("img2col_load destination must be at least 16x32")
+    if stride not in (1, 2):
+        raise ValueError("TLS stride must be 1 or 2")
+    if dilation not in (1, 2, 3):
+        raise ValueError("TLS dilation must be 1, 2, or 3")
+    if padding not in (0, 1, 2, 3):
+        raise ValueError("TLS padding must be in [0, 3]")
+    if filter_size not in (1, 3, 5, 7):
+        raise ValueError("TLS filter_size must be 1, 3, 5, or 7")
+    _validate_tls_sample_window(sample_idx, sample_num, filter_size)
+    ox, oy, on = output_coord
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.tileop.hcu_img2col_load"),
+        _region(src, "r", list(_extent(src) or extent)),
+        _region(dst, "w", list(extent)),
+        ox,
+        oy,
+        on,
+        coffset,
+        stride,
+        dilation,
+        padding,
+        filter_size,
+        sample_idx,
+        -1 if check_bounds is None else int(check_bounds),
+        int(sample_num),
+        0,
+        int(bypass_l1),
+        annotations=_normalize_annotations(annotations),
+    )
+
+
+def filter_load(
+    src,
+    dst,
+    *,
+    output_channel=0,
+    coffset=0,
+    sample_idx: int = 0,
+    sample_num: int = 1,
+    check_bounds: bool | None = None,
+    bypass_l1: bool = False,
+    annotations: dict | None = None,
+):
+    """Load contiguous ``(OC, KH, KW, IC)`` B16 weights using HCU TLS.
+
+    ``dst`` is ``(blockN, blockK * sample_num)``, where blockK is the padded
+    channel span per sample, a positive multiple of 32. Its K order matches
+    ``img2col_load``: sample-major, channel-minor. ``output_channel`` selects
+    the first OC; ``coffset`` selects the first 32-channel group within every
+    sample. KH/KW are inferred and must be equal and in {1, 3, 5, 7}.
+
+    ``output_channel``, ``coffset`` and ``sample_idx`` must be uniform within
+    each wave and are scalarized before TLS descriptor calculations.
+
+    ``bypass_l1`` selects the TLS instruction's BPS cache policy and defaults
+    to False. As with ``img2col_load``, it requires gfx948/B1 and uses the
+    typed BPS operand; gfx946 rejects True. It does not add waits or change
+    the shared/fragment layout.
+
+    Async group defaults and explicit group-control ``annotations`` are the
+    same as ``img2col_load`` / ``matrix_load``.
+
+    Consume the shared destination directly through
+    ``gemm(a, dst, accum, transpose_B=True)``, or read it through
+    ``ds_read_format`` into a fragment first. Both paths use the producer's
+    selected LDS descriptor. No global weight repacking is
+    needed, including IC16: the destination has 32 slots per sample and TLS
+    zero-fills the channel tail. Synchronization is supplied by the caller.
+    """
+    if check_bounds is not None and not isinstance(check_bounds, bool):
+        raise TypeError("check_bounds must be None or bool")
+    if not isinstance(bypass_l1, bool):
+        raise TypeError("bypass_l1 must be a compile-time bool")
+    src_buffer, dst_buffer = _buffer(src), _buffer(dst)
+    if src_buffer is None or not is_global(src_buffer) or len(src_buffer.shape) != 4:
+        raise ValueError("filter_load source must be a rank-4 (OC, KH, KW, IC) global buffer")
+    if dst_buffer is None or not is_shared(dst_buffer):
+        raise ValueError("filter_load destination must be shared")
+    extent = _extent(dst)
+    if extent is None or len(extent) < 2:
+        raise ValueError("filter_load destination must have a 2D (blockN, K) matrix tile")
+    _validate_img2col_dst_k(src_buffer.shape[-1], extent[-1], sample_num)
+    if extent[-2] < 16:
+        raise ValueError("filter_load destination must be at least 16x32")
+    kh, kw = src_buffer.shape[1:3]
+    if not isinstance(kh, (int, tirx.IntImm)) or not isinstance(kw, (int, tirx.IntImm)):
+        raise ValueError("filter_load requires static KH and KW")
+    filter_size = int(kh)
+    if filter_size != int(kw) or filter_size not in (1, 3, 5, 7):
+        raise ValueError("TLS filter_size requires square 1/3/5/7 filters")
+    _validate_tls_sample_window(sample_idx, sample_num, filter_size)
+    return tirx.call_intrin(
+        "handle",
+        tirx.op.Op.get("tl.tileop.hcu_img2col_load"),
+        _region(src, "r", list(_extent(src))),
+        _region(dst, "w", list(extent)),
+        0,
+        0,
+        output_channel,
+        coffset,
+        1,
+        1,
+        0,
+        filter_size,
+        sample_idx,
+        -1 if check_bounds is None else int(check_bounds),
+        int(sample_num),
+        1,
+        int(bypass_l1),
+        annotations=_normalize_annotations(annotations),
     )
 
 
@@ -231,4 +487,4 @@ def copy_scale(src, dst, *, op_ctrl: int = 0):
     return tirx.call_intrin("handle", tirx.op.Op.get("tl.tileop.copy_scale"), *args)
 
 
-__all__ = ("copy", "matrix_load", "matrix_store", "ds_read_format", "copy_scale")
+__all__ = ("copy", "matrix_load", "img2col_load", "filter_load", "matrix_store", "ds_read_format", "copy_scale")

@@ -410,18 +410,22 @@ struct tilelang_mls_base
     });
   }
 
-  template <typename T, bool refresh_k = true, bool refresh_mn = true>
+  template <typename T, bool refresh_k = true, bool refresh_mn = true,
+            bool BypassL1 = false>
   TL_DEVICE void async_mls_load_asm(TL_LDS_ADDR void *smem,
                                     ::tl::index_t block_k_base,
                                     ::tl::index_t block_mn_base) {
+    static_assert(!BypassL1 || HcuArch == ::tl::hcu_target_enum::gfx946 ||
+                      HcuArch == ::tl::hcu_target_enum::gfx948,
+                  "matrix_load bypass_l1=True requires gfx946/gfx948");
     auto *typed_smem = reinterpret_cast<TL_LDS_ADDR T *>(smem);
     constexpr bool refresh_filter = ResourceAlongMN ? refresh_k : refresh_mn;
     if constexpr (refresh_filter) {
-      async_mls_load_asm_impl_rt<T, false>(typed_smem,
-                                           ::tl::bool_constant<false>{},
-                                           block_k_base, block_mn_base);
+      async_mls_load_asm_impl_rt<T, BypassL1>(typed_smem,
+                                              ::tl::bool_constant<BypassL1>{},
+                                              block_k_base, block_mn_base);
     } else {
-      async_mls_load_asm_impl_ct<T, false>(typed_smem);
+      async_mls_load_asm_impl_ct<T, BypassL1>(typed_smem);
     }
   }
 
@@ -561,19 +565,21 @@ template <typename BlockSize, typename MlsTileSize, ::tl::index_t WarpMN,
           ::tl::index_t WarpK, typename DataType, ::tl::index_t Alt, bool Trans,
           ::tl::hcu_target_enum HcuArch,
           ::tl::index_t DstBits = mls_elem_bits_v<DataType>,
-          bool refresh_k = true, bool refresh_mn = true>
+          bool refresh_k = true, bool refresh_mn = true, bool BypassL1 = false,
+          mls_resource_axis ResourceAxis = mls_resource_axis::auto_select>
 TL_DEVICE void
 mls_load_tile(DataType *p_data, ::tl::index_t mls_stride,
               ::tl::index_t mn_length_raw, ::tl::index_t k_length_raw,
               ::tl::index_t block_mn_base, ::tl::index_t block_k_base,
               TL_LDS_ADDR void *smem, ::tl::index_t warp_id_offset = 0) {
-  using MlsBase = tilelang_mls_base<BlockSize, MlsTileSize, WarpMN, WarpK,
-                                    DataType, Alt, Trans, HcuArch, DstBits>;
+  using MlsBase =
+      tilelang_mls_base<BlockSize, MlsTileSize, WarpMN, WarpK, DataType, Alt,
+                        Trans, HcuArch, DstBits, ResourceAxis>;
   MlsBase mls(p_data, mls_stride, mn_length_raw, k_length_raw, warp_id_offset);
   mls.set_window_origin(
       ::tl::make_array<::tl::index_t>(block_mn_base, block_k_base));
   auto *typed_smem = reinterpret_cast<TL_LDS_ADDR DataType *>(smem);
-  mls.template async_mls_load_asm<DataType, refresh_k, refresh_mn>(
+  mls.template async_mls_load_asm<DataType, refresh_k, refresh_mn, BypassL1>(
       typed_smem, block_k_base, block_mn_base);
 }
 

@@ -201,6 +201,14 @@ public:
 
   virtual TileOperator Clone() const = 0;
 
+  /*! \brief Explicit asynchronous global-to-shared transfer.
+   *
+   * Backend copy-like ops advertise this semantic to the common pipeline
+   * planner. Their lowering honors kAsyncCopyNoImplicitCommitWait when the
+   * pipeline takes ownership of commit/wait placement.
+   */
+  virtual bool IsAsyncGlobalToSharedCopy() const { return false; }
+
   virtual AccessRegions GetAccessRegions() const {
     AccessRegions result;
     for (const auto &access : access_regions_) {

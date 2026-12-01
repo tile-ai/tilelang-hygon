@@ -126,6 +126,8 @@ class HCUMatrixCoreIntrinEmitter:
         use_lit: bool | None = None,
         use_lts: bool = False,
         mmac_k_dim: int | None = None,
+        a_lds_descriptor=None,
+        b_lds_descriptor=None,
     ):
         self.a_dtype = _normalize_dtype_str(a_dtype)
         self.b_dtype = _normalize_dtype_str(b_dtype)
@@ -138,6 +140,8 @@ class HCUMatrixCoreIntrinEmitter:
         self.block_k_warps = int(block_k_warps)
         self.thread_var = thread_var
         self.thread_bounds_min = int(thread_bounds_min)
+        self.a_lds_descriptor = a_lds_descriptor
+        self.b_lds_descriptor = b_lds_descriptor
         self.use_tf32 = bool(use_tf32)
         self.fp4_mmac_mode = str(fp4_mmac_mode)
         self.use_lts = bool(use_lts)
@@ -407,15 +411,22 @@ class HCUMatrixCoreIntrinEmitter:
         region = self._legalize_to_buffer_region(src)
         return mls_block_mn_k_from_region(region, mls_trans)
 
-    def _resolve_mls_tiles(self, mls_trans: bool, block_mn: int, block_k: int, dtype) -> tuple[int, int]:
-        return compute_mls_tiles(
-            mls_trans,
-            block_mn,
-            block_k,
-            self.threads,
-            self.target,
-            dtype,
-        )
+    def _resolve_mls_lds_protocol(self, mls_trans: bool, block_mn: int, block_k: int, dtype, descriptor):
+        if descriptor is not None:
+            if bool(descriptor.trans) != mls_trans:
+                raise ValueError("GEMM reader orientation conflicts with producer LDS descriptor")
+            if int(descriptor.alt) != 1:
+                raise ValueError("Direct shared GEMM requires an Alt1 LDS reader")
+            tile_mn, tile_k = int(descriptor.tile_mn), int(descriptor.tile_k)
+            if tile_mn <= 0 or tile_k <= 0 or block_mn % tile_mn or block_k % tile_k:
+                raise ValueError("Producer LDS descriptor does not divide the full shared plane")
+            if int(descriptor.physical_bits) != int(DataType(dtype).bits):
+                raise ValueError("Producer LDS descriptor bitwidth conflicts with shared storage")
+            return tile_mn, tile_k, int(descriptor.physical_bits)
+        # Handwritten emitters and legacy IR without metadata retain MLS auto.
+        tile_mn, tile_k = compute_mls_tiles(mls_trans, block_mn, block_k, self.threads, self.target, dtype)
+        bits = hcu_mls_lds_bits(dtype, mls_trans=mls_trans, tile_mn=tile_mn, tile_k=tile_k, target=self.target)
+        return tile_mn, tile_k, bits
 
     def get_ldmatrix_index_map(self, is_b=False):
         from .hcu_mmac_layout import (
@@ -754,15 +765,13 @@ class HCUMatrixCoreIntrinEmitter:
         lds_block_mn, lds_block_k, ds_read_mn, ds_read_k, origin_mn, origin_k = mls_full_and_read_mn_k(A_mls_src, mls_trans)
         # Mls tile / LdsDesc follow the full write shape.
         reg_bits = 8 if self.fp4_mmac_mode == "f8f6f4" else elem_bits(A_local_buf.dtype)
-        tile_mn, tile_k = compute_mls_tiles(
+        tile_mn, tile_k, lds_bits = self._resolve_mls_lds_protocol(
             mls_trans,
             lds_block_mn,
             lds_block_k,
-            self.threads,
-            self.target,
             self.a_dtype,
+            self.a_lds_descriptor,
         )
-        lds_bits = hcu_mls_lds_bits(self.a_dtype, mls_trans=mls_trans, tile_mn=tile_mn, tile_k=tile_k, target=self.target)
         check_mls_slice_aligned_to_tile(
             origin_mn=origin_mn,
             origin_k=origin_k,
@@ -790,7 +799,15 @@ class HCUMatrixCoreIntrinEmitter:
             lds_bits=lds_bits if self.fp4_mmac_mode == "f8f6f4" else None,
             reg_bits=reg_bits if self.fp4_mmac_mode == "f8f6f4" else None,
         )
-        src_ptr = retrieve_mls_lds_base_ptr(A_mls_src, "r")
+        src_ptr = retrieve_mls_lds_base_ptr(
+            A_mls_src,
+            "r",
+            tile_mn=tile_mn,
+            tile_k=tile_k,
+            mls_trans=mls_trans,
+            target=self.target,
+            lds_bits=lds_bits,
+        )
         dst_ptr = retrieve_ptr(A_local_buf, "rw")
         warp_id_offset = self.scoped_warp_id_offset()
         self._a_full_k = True
@@ -818,15 +835,13 @@ class HCUMatrixCoreIntrinEmitter:
         mls_trans = self.b_transposed
         lds_block_mn, lds_block_k, ds_read_mn, ds_read_k, origin_mn, origin_k = mls_full_and_read_mn_k(B_mls_src, mls_trans)
         reg_bits = 8 if self.fp4_mmac_mode == "f8f6f4" else elem_bits(B_local_buf.dtype)
-        tile_mn, tile_k = compute_mls_tiles(
+        tile_mn, tile_k, lds_bits = self._resolve_mls_lds_protocol(
             mls_trans,
             lds_block_mn,
             lds_block_k,
-            self.threads,
-            self.target,
             self.b_dtype,
+            self.b_lds_descriptor,
         )
-        lds_bits = hcu_mls_lds_bits(self.b_dtype, mls_trans=mls_trans, tile_mn=tile_mn, tile_k=tile_k, target=self.target)
         check_mls_slice_aligned_to_tile(
             origin_mn=origin_mn,
             origin_k=origin_k,
@@ -857,7 +872,15 @@ class HCUMatrixCoreIntrinEmitter:
             reg_bits=reg_bits if self.fp4_mmac_mode == "f8f6f4" else None,
             min_n_per_warp=self.min_n_per_warp,
         )
-        src_ptr = retrieve_mls_lds_base_ptr(B_mls_src, "r")
+        src_ptr = retrieve_mls_lds_base_ptr(
+            B_mls_src,
+            "r",
+            tile_mn=tile_mn,
+            tile_k=tile_k,
+            mls_trans=mls_trans,
+            target=self.target,
+            lds_bits=lds_bits,
+        )
         dst_ptr = retrieve_ptr(B_local_buf, "rw")
         warp_id_offset = self.scoped_warp_id_offset()
         self._b_full_k = True

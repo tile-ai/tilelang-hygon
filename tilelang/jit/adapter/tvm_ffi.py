@@ -20,6 +20,7 @@ from tvm.relax import TensorType
 from tilelang.backend.target import determine_target
 from tilelang.jit.abi import CALLEE_ALLOCATED_OUTPUTS_ATTR
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
+from tilelang.jit.adapter.output_shape import compile_shape_expression
 from tilelang.utils.language import retrieve_func_from_module
 from tilelang.engine.param import KernelParam
 from tilelang.language.dtypes import dtype
@@ -239,6 +240,33 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         dynamic_symbolic_map = self.dynamic_symbolic_map
         assert dynamic_symbolic_map is not None
 
+        def symbolic_value(symbol, tensor_list, output_index):
+            if symbol not in dynamic_symbolic_map:
+                # Disk-cached KernelParam shapes may deserialize their Vars
+                # separately from the PrimFunc used to build this map.
+                matches = [key for key in dynamic_symbolic_map if str(key) == str(symbol)]
+                if len(matches) != 1:
+                    raise ValueError(f"Cannot resolve symbolic dimension {symbol} of output parameter {output_index}.")
+                symbol = matches[0]
+            ref_id, ref_tensor_idx, ref_shape_idx, stride_scale = dynamic_symbolic_map[symbol]
+            ref_tensor = tensor_list[ref_tensor_idx]
+            if ref_tensor is None:
+                raise ValueError(
+                    f"Cannot resolve symbolic dimension {symbol} of output parameter {output_index}: "
+                    f"parameter {ref_tensor_idx} has not been supplied or allocated yet."
+                )
+            if ref_id == 2:
+                return int(ref_tensor)
+            if ref_id == 0:
+                return ref_tensor.shape[ref_shape_idx]
+            return ref_tensor.stride()[ref_shape_idx] * stride_scale
+
+        # Prepare arithmetic dimensions once; ordinary symbols keep their path.
+        for output_index in self.result_idx:
+            for dimension, extent in enumerate(param_shapes[output_index]):
+                if isinstance(extent, tirx.PrimExpr) and not isinstance(extent, tirx.Var):
+                    param_shapes[output_index][dimension] = compile_shape_expression(extent, dynamic_symbolic_map)
+
         # Prepare helpers for friendly dtype error messages
         prim_func = self.prim_func
         buffer_map = prim_func.buffer_map
@@ -288,35 +316,9 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                     # Now working with native Python list, no FFI calls needed
                     for s in param_shapes[i]:
                         if isinstance(s, tirx.Var):
-                            for key in dynamic_symbolic_map:
-                                if str(s) == str(key):
-                                    ref_id, ref_tensor_idx, ref_shape_idx, stride_scale = dynamic_symbolic_map[key]
-                                    # ref_tensor_idx is a PrimFunc parameter index. `inputs` holds only
-                                    # the non-output parameters, so an output-before-input signature
-                                    # ([out, in, n]) would read the wrong slot or run off the end;
-                                    # `tensor_list` is sized and indexed by parameter position.
-                                    ref_tensor = tensor_list[ref_tensor_idx]
-                                    if ref_id == 2:
-                                        if ref_tensor is None:
-                                            param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
-                                            raise ValueError(
-                                                f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
-                                                f"it is taken from scalar parameter {ref_tensor_idx}, which has not "
-                                                f"been supplied."
-                                            )
-                                        shape.append(ref_tensor)
-                                        continue
-                                    if ref_tensor is None:
-                                        param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
-                                        raise ValueError(
-                                            f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
-                                            f"it is taken from parameter {ref_tensor_idx}, which is an output that has "
-                                            f"not been allocated yet."
-                                        )
-                                    if ref_id == 0:
-                                        shape.append(ref_tensor.shape[ref_shape_idx])
-                                    elif ref_id == 1:
-                                        shape.append(ref_tensor.stride()[ref_shape_idx] * stride_scale)
+                            shape.append(symbolic_value(s, tensor_list, i))
+                        elif callable(s):
+                            shape.append(s(tensor_list))
                         else:  # Already converted to Python int during initialization
                             shape.append(s)
 

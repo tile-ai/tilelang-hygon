@@ -1701,7 +1701,7 @@ def test_gemm_blockscaled_f8f6f4_operand_combinations(a_dtype, b_dtype, unpack_s
         a_dtype=a_dtype,
         b_dtype=b_dtype,
     )
-    kernel = tl.compile(program, out_idx=[4], verbose=True)
+    kernel = tl.compile(program, out_idx=[4], verbose=True, execution_backend="cython")
     source = kernel.get_kernel_source()
     assert re.search(rf"mmac_scale_fp4_body<[^>]+, 32, {real_ab_type}, tl::hcu::ScaleRowLayout<", source)
 

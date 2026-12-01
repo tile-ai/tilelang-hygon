@@ -103,7 +103,18 @@ TL_DEVICE index_t get_lane_id() { return __lane_id(); }
 
 TL_DEVICE index_t get_warp_id()
 {
+#if __has_builtin(__builtin_hcu_get_wave_id)
+    // Expose the uniform workgroup wave index to the compiler. Newer targets
+    // use a native scalar read for MLS/TLS descriptors and DS readers.
+#if defined(__gfx946__) || defined(__gfx948__)
+    return __builtin_hcu_get_wave_id();
+#else
+    // Older platforms use the explicit thread-id form of the builtin.
+    return __builtin_hcu_get_wave_id(threadIdx.x);
+#endif
+#else
     return __builtin_amdgcn_readfirstlane(threadIdx.x / get_warp_size());
+#endif
 }
 
 //wasp ids
@@ -111,14 +122,14 @@ template <index_t SubWGSize>
 TL_DEVICE index_t get_sub_warp_id(number<SubWGSize>)
 {
     static_assert(SubWGSize % 2 == 0, "wrong! SubWGSize must be multiples of 2!");
-    return __builtin_amdgcn_readfirstlane(threadIdx.x / get_warp_size() & (SubWGSize-1));
+    return get_warp_id() & (SubWGSize-1);
 }
 
 template <index_t SubWGSize>
 TL_DEVICE index_t get_sub_warpgroup_id(number<SubWGSize>)
 {
     static_assert(SubWGSize % 2 == 0, "wrong! SubWGSize must be multiples of 2!");
-    return __builtin_amdgcn_readfirstlane(threadIdx.x / get_warp_size() / SubWGSize);
+    return get_warp_id() / SubWGSize;
 }
 
 TL_DEVICE index_t get_thread_id() { return threadIdx.x; }

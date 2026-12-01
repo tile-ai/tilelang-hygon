@@ -6,6 +6,7 @@
 #define TVM_TL_HCU_OP_GEMM_PARTITION_H_
 
 #include "hcu/op/scale_format.h"
+#include "hcu/utils/mls_gemm_dep.h"
 #include "op/gemm.h"
 
 namespace tvm {
@@ -57,7 +58,9 @@ HcuMnPerWarp ComputeWarpPartitionHCU(
     const GemmWarpPolicyNode &policy, int M, int N, int K, int k_pack,
     int element_bits, int block_size, Target target, bool A_from_mls,
     bool B_from_mls, bool A_mls_trans, bool B_mls_trans,
-    int extra_min_m_per_warp = 0, int extra_min_n_per_warp = 0, int mmac_k = 0);
+    int extra_min_m_per_warp = 0, int extra_min_n_per_warp = 0, int mmac_k = 0,
+    Optional<MlsLdsDescriptor> a_descriptor = {},
+    Optional<MlsLdsDescriptor> b_descriptor = {});
 
 /// Minimum MN extent required to keep one ScaleFormat atom inside a segment.
 int ScaleFormatMinMnPerWarp(ScaleLdsFormat scale_format);

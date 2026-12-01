@@ -172,15 +172,28 @@ HcuMnPerWarp ResolveHcuMnPerWarp(int element_bits, bool A_from_mls,
 
 int ResolveMlsConsumerMnAtom(bool from_mls, bool mls_trans, int block_mn,
                              int block_k, int block_size, Target target,
-                             int element_bits) {
+                             int element_bits,
+                             const Optional<MlsLdsDescriptor> &descriptor) {
   if (!from_mls) {
     return 0;
   }
 
   int producer_warp_mn, producer_warp_k, tile_mn, tile_k;
-  ComputeMlsWarpPartition(mls_trans, block_mn, block_k, block_size, target,
-                          element_bits, producer_warp_mn, producer_warp_k,
-                          tile_mn, tile_k, element_bits);
+  if (descriptor.defined()) {
+    const auto &desc = descriptor.value();
+    ICHECK_EQ(desc->trans, mls_trans)
+        << "GEMM operand orientation conflicts with producer LDS descriptor";
+    ICHECK_GT(desc->tile_mn, 0);
+    ICHECK_GT(desc->tile_k, 0);
+    tile_mn = desc->tile_mn;
+    tile_k = desc->tile_k;
+    element_bits = desc->physical_bits;
+  } else {
+    // Legacy/manual paths without producer metadata retain MLS inference.
+    ComputeMlsWarpPartition(mls_trans, block_mn, block_k, block_size, target,
+                            element_bits, producer_warp_mn, producer_warp_k,
+                            tile_mn, tile_k, element_bits);
+  }
 
   // Keep GEMM consumer warp boundaries compatible with MLS atoms whose LDS
   // layout is not additive across an arbitrary MN split.  The large b16/b8/b4
@@ -207,7 +220,9 @@ HcuMnPerWarp ComputeWarpPartitionHCU(const GemmWarpPolicyNode &policy, int M,
                                      bool A_from_mls, bool B_from_mls,
                                      bool A_mls_trans, bool B_mls_trans,
                                      int extra_min_m_per_warp,
-                                     int extra_min_n_per_warp, int mmac_k) {
+                                     int extra_min_n_per_warp, int mmac_k,
+                                     Optional<MlsLdsDescriptor> a_descriptor,
+                                     Optional<MlsLdsDescriptor> b_descriptor) {
   const bool use_mls = A_from_mls || B_from_mls;
   const int warp_size = TargetHcuGetWarpSize(target);
   ICHECK_GE(block_size, warp_size)
@@ -220,10 +235,12 @@ HcuMnPerWarp ComputeWarpPartitionHCU(const GemmWarpPolicyNode &policy, int M,
   HcuMnPerWarp floors = ResolveHcuMnPerWarp(
       element_bits, A_from_mls, B_from_mls, A_mls_trans, B_mls_trans,
       extra_min_m_per_warp, extra_min_n_per_warp);
-  int a_consumer_atom_mn = ResolveMlsConsumerMnAtom(
-      A_from_mls, A_mls_trans, M, K, block_size, target, element_bits);
-  int b_consumer_atom_mn = ResolveMlsConsumerMnAtom(
-      B_from_mls, B_mls_trans, N, K, block_size, target, element_bits);
+  int a_consumer_atom_mn =
+      ResolveMlsConsumerMnAtom(A_from_mls, A_mls_trans, M, K, block_size,
+                               target, element_bits, a_descriptor);
+  int b_consumer_atom_mn =
+      ResolveMlsConsumerMnAtom(B_from_mls, B_mls_trans, N, K, block_size,
+                               target, element_bits, b_descriptor);
   const int kMPerWarp = floors.m_per_warp;
   const int kNPerWarp = floors.n_per_warp;
   ICHECK(element_bits == 4 || element_bits == 8 || element_bits == 16 ||
@@ -462,19 +479,26 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                               Integer(info.element_bits), Integer(info.mmac_k),
                               Integer(info.real_ab_type)};
       });
-  refl::GlobalDef().def(
+  refl::GlobalDef().def_packed(
       "tl.GemmWarpPolicyComputeWarpPartitionHCU",
-      [](GemmWarpPolicy policy, int M, int N, int K, int k_pack,
-         int element_bits, int block_size, Target target, int mmac_k,
-         bool A_from_mls, bool B_from_mls, bool A_mls_trans, bool B_mls_trans,
-         int extra_min_m_per_warp, int extra_min_n_per_warp) {
+      [](ffi::PackedArgs args, ffi::Any *result) {
+        ICHECK(args.size() == 15 || args.size() == 17);
+        auto policy = args[0].cast<GemmWarpPolicy>();
         ICHECK(policy.defined());
+        Optional<MlsLdsDescriptor> a_descriptor, b_descriptor;
+        if (args.size() == 17) {
+          a_descriptor = args[15].cast<Optional<MlsLdsDescriptor>>();
+          b_descriptor = args[16].cast<Optional<MlsLdsDescriptor>>();
+        }
         hcu::HcuMnPerWarp floors = hcu::ComputeWarpPartitionHCU(
-            *policy.get(), M, N, K, k_pack, element_bits, block_size, target,
-            A_from_mls, B_from_mls, A_mls_trans, B_mls_trans,
-            extra_min_m_per_warp, extra_min_n_per_warp, mmac_k);
-        return Array<Integer>{Integer(floors.m_per_warp),
-                              Integer(floors.n_per_warp)};
+            *policy.get(), args[1].cast<int>(), args[2].cast<int>(),
+            args[3].cast<int>(), args[4].cast<int>(), args[5].cast<int>(),
+            args[6].cast<int>(), args[7].cast<Target>(), args[9].cast<bool>(),
+            args[10].cast<bool>(), args[11].cast<bool>(), args[12].cast<bool>(),
+            args[13].cast<int>(), args[14].cast<int>(), args[8].cast<int>(),
+            a_descriptor, b_descriptor);
+        *result = Array<Integer>{Integer(floors.m_per_warp),
+                                 Integer(floors.n_per_warp)};
       });
 }
 

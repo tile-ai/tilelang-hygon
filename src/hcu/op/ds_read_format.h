@@ -22,6 +22,10 @@ public:
   Array<Range> dst_ranges;
   /// Consumer GEMM facts from AnnotateMlsGemmDep (optional).
   Optional<MlsGemmDepMeta> gemm_dep_;
+  // Explicit producer contract (TLS img2col currently requires trans=true).
+  bool has_mls_trans_{false};
+  bool mls_trans_{true};
+  Optional<MlsLdsDescriptor> lds_descriptor_;
   int alt_{1};
   bool hcu_linear_ds_read_{false};
   bool hcu_layout_ds_read_{false};
@@ -38,6 +42,9 @@ public:
         .def_ro("src_ranges", &DsReadFormatNode::src_ranges)
         .def_ro("dst_ranges", &DsReadFormatNode::dst_ranges)
         .def_ro("alt_", &DsReadFormatNode::alt_)
+        .def_ro("has_mls_trans_", &DsReadFormatNode::has_mls_trans_)
+        .def_ro("mls_trans_", &DsReadFormatNode::mls_trans_)
+        .def_ro("lds_descriptor_", &DsReadFormatNode::lds_descriptor_)
         .def_ro("gemm_dep_", &DsReadFormatNode::gemm_dep_);
   }
 

@@ -28,6 +28,11 @@ inline bool IsMlsLoadTileExternCall(const tirx::CallNode *call) {
   return IsCallExternWithPrefix(call, "tl::mls::mls_load_tile");
 }
 
+inline bool IsTlsImg2ColLoadExternCall(const tirx::CallNode *call) {
+  return IsCallExternWithPrefix(call, "tl::tls::img2col_load_b16") ||
+         IsCallExternWithPrefix(call, "tl::tls::async_load");
+}
+
 inline bool IsMlsStoreTileExternCall(const tirx::CallNode *call) {
   return IsCallExternWithPrefix(call, "tl::mls::mls_store_tile");
 }

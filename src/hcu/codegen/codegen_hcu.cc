@@ -836,6 +836,9 @@ std::string CodeGenTileLangHCU::Finish() {
         << "#include <tl_templates/hcu/mls/tilelang_ds_read_format.hpp>\n";
   }
   decl_stream << "#include <tl_templates/hcu/copy.h>\n";
+  if (enable_tls_) {
+    decl_stream << "#include <tl_templates/hcu/tls/tls_img2col.hpp>\n";
+  }
   if (enable_cache_warmup_) {
     decl_stream << "#include <tl_templates/hcu/cache_warmup.h>\n";
   }
@@ -1544,6 +1547,14 @@ std::string MlsBaseTemplateFromLoadTile(const std::string &sym) {
       os << ", ";
     os << args[i];
   }
+  const std::string resource_axis = ::tvm::tl::MlsParseResourceAxis(args);
+  if (resource_axis != "auto_select") {
+    // ResourceAxis follows DstBits. Legacy symbols may omit DstBits, so
+    // materialize its default before supplying the later template argument.
+    if (!has_dst_bits_arg)
+      os << ", tl::mls::mls_elem_bits_v<" << args[4] << ">";
+    os << ", tl::mls::mls_resource_axis::" << resource_axis;
+  }
   os << ">";
   return os.str();
 }
@@ -1568,11 +1579,13 @@ std::string MlsAsyncLoadTemplateArgs(const std::string &template_args) {
   auto args = SplitTopLevelTemplateArgs(template_args);
   ICHECK_GE(args.size(), 1U)
       << "MLS async_load expects at least DataType template arg";
-  // Hoist emits async_load<dtype, refresh_k, refresh_mn>.
+  // Hoist emits async_load<dtype, refresh_k, refresh_mn[, bypass_l1]>.
   const std::string refresh_k = args.size() > 1 ? args[1] : "true";
   const std::string refresh_mn = args.size() > 2 ? args[2] : "true";
   std::ostringstream os;
   os << args[0] << ", " << refresh_k << ", " << refresh_mn;
+  if (args.size() > 3)
+    os << ", " << args[3];
   return os.str();
 }
 
@@ -1656,6 +1669,45 @@ void CodeGenTileLangHCU::VisitStmt_(const EvaluateNode *op) {
         ICHECK(inserted || it->second == source->value)
             << "conflicting generated scale layout functor " << name->value;
         enable_scale_buffer_ = true;
+        return;
+      }
+      const std::string tls_init_prefix = "tl::tls::resource_init<";
+      if (sym.find(tls_init_prefix) == 0) {
+        enable_tls_ = true;
+        ICHECK(call->args.size() == 7U || call->args.size() == 10U)
+            << "TLS resource_init expects symbol, name, src, ox, oy, on, "
+               "warp_id_offset[, N, H, W]";
+        const auto *name = call->args[1].as<StringImmNode>();
+        ICHECK(name) << "TLS resource_init expects a string context name";
+        const std::string type = sym.substr(
+            tls_init_prefix.size(), sym.size() - tls_init_prefix.size() - 1);
+        std::vector<std::string> args;
+        for (size_t i = 2; i < call->args.size(); ++i)
+          args.push_back(PrintExpr(call->args[i]));
+        PrintIndent();
+        stream << "using " << name->value << "_t = " << type << ";\n";
+        PrintIndent();
+        stream << name->value << "_t " << name->value << "(";
+        for (size_t i = 0; i < args.size(); ++i) {
+          if (i)
+            stream << ", ";
+          stream << args[i];
+        }
+        stream << ");\n";
+        return;
+      }
+      if (sym == "tl::tls::async_load") {
+        enable_tls_ = true;
+        ICHECK_EQ(call->args.size(), 5U)
+            << "TLS async_load expects symbol, name, dst, coffset, sample_idx";
+        const auto *name = call->args[1].as<StringImmNode>();
+        ICHECK(name) << "TLS async_load expects a string context name";
+        const std::string dst = PrintExpr(call->args[2]);
+        const std::string channel = PrintExpr(call->args[3]);
+        const std::string sample = PrintExpr(call->args[4]);
+        PrintIndent();
+        stream << name->value << ".issue(" << dst << ", " << channel << ", "
+               << sample << ");\n";
         return;
       }
       const std::string resource_init_prefix = "tl::mls::resource_init<";
@@ -1834,8 +1886,13 @@ void CodeGenTileLangHCU::VisitStmt_(const EvaluateNode *op) {
            << mn_base << ", " << k_base << "));\n";
     PrintIndent();
     stream << obj_name << ".template async_mls_load_asm<" << data_type << ", "
-           << refresh_k << ", " << refresh_mn << ">(" << dst_ptr << ", "
-           << k_base << ", " << mn_base << ");\n";
+           << refresh_k << ", " << refresh_mn;
+    const std::string load_prefix = "tl::mls::mls_load_tile<";
+    const auto template_args = SplitTopLevelTemplateArgs(
+        sym.substr(load_prefix.size(), sym.size() - load_prefix.size() - 1));
+    if (::tvm::tl::MlsParseBypassL1(template_args))
+      stream << ", true";
+    stream << ">(" << dst_ptr << ", " << k_base << ", " << mn_base << ");\n";
     return;
   }
   if (call && IsMlsStoreTileCallExtern(call)) {
@@ -2919,6 +2976,9 @@ void CodeGenTileLangHCU::PrintCallExtern(Type ret_type,
   std::string sym = global_symbol.operator std::string();
   if (sym.find("tl::mls::") != std::string::npos) {
     enable_gemm_mls_ = true;
+  }
+  if (sym.find("tl::tls::") == 0) {
+    enable_tls_ = true;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
   if (ret_dtype.is_vector()) {
