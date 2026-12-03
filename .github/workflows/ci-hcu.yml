@@ -8,6 +8,15 @@
 # Pull requests run only after the `ready-hcu` label is added. Every push removes
 # the label again (hcu-label-reset.yml), so it has to be re-added to retrigger.
 #
+# PRs are gated on pull_request_target, not pull_request: GitHub withholds repo/org
+# `vars` from `pull_request` runs coming from a fork, so HCU_CI_PR_BASE_BRANCHES and
+# the infra endpoints would all be empty there and the job would be skipped silently.
+# pull_request_target runs in the base repo context (vars available, token still
+# read-only thanks to `permissions:` below) and the checkout step pins the PR head
+# explicitly, so the PR code is what gets built and tested. The trust boundary is the
+# maintainer adding the `ready-hcu` label - never add `secrets.*` to this workflow,
+# because PR code runs inside these steps.
+#
 # Branch gating via repo variables HCU_CI_PUSH_BRANCHES / HCU_CI_PR_BASE_BRANCHES
 # (comma-separated). workflow_dispatch always runs.
 # Job container must include --privileged (hy-smi/CIsmi). Do not pass --network=host
@@ -22,7 +31,7 @@ on:
         type: boolean
         required: false
         default: true
-  pull_request:
+  pull_request_target:
     types:
       - labeled
   push:
@@ -53,14 +62,14 @@ jobs:
   hcu-tests:
     name: HCU Tests (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
     concurrency:
-      group: hcu-ci-${{ github.ref }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+      group: hcu-ci-${{ github.event.pull_request.number || github.ref }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
       cancel-in-progress: true
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         vars.HCU_CI_PUSH_BRANCHES != '' &&
         contains(format(',{0},', vars.HCU_CI_PUSH_BRANCHES), format(',{0},', github.ref_name))) ||
-      (github.event_name == 'pull_request' &&
+      (github.event_name == 'pull_request_target' &&
         github.event.action == 'labeled' &&
         github.event.label.name == 'ready-hcu' &&
         vars.HCU_CI_PR_BASE_BRANCHES != '' &&
@@ -88,6 +97,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
+          # pull_request_target resolves both the workflow and the checkout ref from the
+          # repository default branch; pin the PR head instead so the PR code (not main)
+          # is what gets built and tested. The `||` fallback keeps push /
+          # workflow_dispatch runs on the event ref.
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           submodules: recursive
 
@@ -148,10 +163,12 @@ jobs:
 
       - name: Sync submodules
         run: |
+          # 容器以 root 运行，workspace 由 runner 用户创建，git>=2.35 会拒绝
+          git config --global --add safe.directory "$PWD"
           for i in $(seq 0 9); do
             echo "submodule sync attempt ${i}"
-            git submodule sync --recursive
-            if git submodule update --init --recursive; then
+            # 必须放进 if 里，否则 sh -e 会立刻退出，重试形同虚设
+            if git submodule sync --recursive && git submodule update --init --recursive; then
               echo "download submodule success"
               break
             fi
