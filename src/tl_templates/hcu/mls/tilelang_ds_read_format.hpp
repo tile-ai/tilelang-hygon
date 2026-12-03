@@ -69,9 +69,11 @@ struct ds_read_format_traits {
 
   static constexpr ::tl::index_t Bits = mls_elem_bits_v<DataType>;
   static constexpr ::tl::index_t LdsPhysicalBits = LdsBits;
+  // Non-transposed Alt4 uses the same LDS packing as the Alt1 MLS writer.
+  static constexpr ::tl::index_t LdsAlt = !Trans && Alt == 4 ? 1 : Alt;
 
   using LdsTraits = mls_lds_desc_param_traits<LdsBlockSize, MlsTileSize, Bits,
-                                              LdsBits, Alt, Trans, HcuArch>;
+                                              LdsBits, LdsAlt, Trans, HcuArch>;
   using MlsAtom = typename LdsTraits::MlsAtom;
   using DsFormatInst = typename mls_ds_traits_with_target<
       MlsAtom, Bits, LdsBits, RegBits, Alt,

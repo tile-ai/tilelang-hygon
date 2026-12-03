@@ -13,7 +13,7 @@ using namespace tirx;
 using namespace ffi;
 
 /// Select a TLS atom and producer warp partition. Atom/dtype policy belongs
-/// to TLS; B16 initially reuses the major-axis-first warp-packing arithmetic.
+/// to TLS and reuse the MLS major-axis-first warp-packing arithmetic.
 /// Explicit LDS descriptor atoms take precedence over automatic selection.
 void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
                              Target target, DataType dtype, int &warp_mn,

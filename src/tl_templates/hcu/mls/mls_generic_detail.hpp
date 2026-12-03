@@ -111,10 +111,11 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
 };
 
 // ========== Trans: 32x32 (PackedShape = (kMN, kK)), tile 32x32 ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_trans_b16, 1,
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_trans_b16, Alt,
                              BlockSizeMN, BlockSizeK, true> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x32_trans_b16, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x32_trans_b16, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 32;
   static constexpr ::tl::index_t MlsTileK = 32;
 
@@ -152,10 +153,11 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_trans_b16, 1,
 };
 
 // ========== Trans: 16x32 (PackedShape = (kMN, kK)), tile 16x32 ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_16x32_trans_b16, 1,
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_16x32_trans_b16, Alt,
                              BlockSizeMN, BlockSizeK, true> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x32_trans_b16, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x32_trans_b16, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 16;
   static constexpr ::tl::index_t MlsTileK = 32;
 
@@ -193,10 +195,11 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_16x32_trans_b16, 1,
 };
 
 // ========== Non-trans: 32x32 (PackedShape = (kK, kMN)), tile 32x32 ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_b16, 1, BlockSizeMN,
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_b16, Alt, BlockSizeMN,
                              BlockSizeK, false> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x32_b16, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x32_b16, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 32;
   static constexpr ::tl::index_t MlsTileK = 32;
 
@@ -222,10 +225,11 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_32x32_b16, 1, BlockSizeMN,
 };
 
 // ========== Non-trans: 32x16 (PackedShape = (kK, kMN)), tile 32x16 ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_32x16_b16, 1, BlockSizeMN,
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_32x16_b16, Alt, BlockSizeMN,
                              BlockSizeK, false> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x16_b16, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_32x16_b16, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 32;
   static constexpr ::tl::index_t MlsTileK = 16;
 
@@ -252,10 +256,11 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_32x16_b16, 1, BlockSizeMN,
 
 // ========== Non-trans: 64x16 (PackedShape = (kMN0, kK, kMN1)), tile 64x16
 // ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_64x16_b16, 1, BlockSizeMN,
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_64x16_b16, Alt, BlockSizeMN,
                              BlockSizeK, false> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_64x16_b16, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_64x16_b16, Alt>;
   static constexpr ::tl::index_t MlsTileMN =
       MlsTraits::kMN0 * MlsTraits::kMN1; // 64
   static constexpr ::tl::index_t MlsTileK = 16;

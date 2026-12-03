@@ -89,10 +89,10 @@ template <> struct DsreadmFormatDispatcher<1, 32, 32, 2, false> {
       DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M32x32_B8_ALT2>;
 };
 
-// DS_S_READ_M64X16_B8_ALT4
-template <> struct DsreadmFormatDispatcher<1, 64, 16, 4, false> {
+// Two DS_S_READ_M64X16_B8_ALT4 per logical tile.
+template <> struct DsreadmFormatDispatcher<1, 64, 32, 4, false> {
   using Type =
-      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x16_B8_ALT4>;
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4>;
 };
 
 // --------------------------------
@@ -108,6 +108,11 @@ template <> struct DsreadmFormatDispatcher<1, 16, 64, 1, true> {
 template <> struct DsreadmFormatDispatcher<1, 32, 32, 2, true> {
   using Type =
       DsreadmFormatAttribute<DsreadmFormatAttributeImpl_MT32x32_B8_ALT2>;
+};
+
+template <> struct DsreadmFormatDispatcher<1, 64, 32, 4, true> {
+  using Type =
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_MT64x32_B8_ALT4>;
 };
 
 // --------------------------------

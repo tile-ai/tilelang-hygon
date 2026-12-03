@@ -707,6 +707,8 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
     dtype_str = "bfloat16_t";
   } else if (src->dtype.is_float16()) {
     dtype_str = "half_t";
+  } else if (src->dtype == DataType::Int(8)) {
+    dtype_str = "int8_t";
   } else if (src->dtype.is_float8_e4m3fn() || src->dtype.is_float8_e4m3()) {
     dtype_str = "tl::fp8_t";
   } else if (src->dtype.is_float8_e5m2() || src->dtype.is_float8_e5m2fnuz()) {
@@ -848,11 +850,20 @@ struct MatrixStoreTileConfig {
 };
 
 const MatrixStoreTileConfig *GetMatrixStoreTileConfig(DataType dtype) {
+  // The transposed 64x32 B8 instruction writes 32 rows by 64 columns.
+  static constexpr MatrixStoreTileConfig kS8Config{8, 4, 32, 64, "int8_t"};
+  static constexpr MatrixStoreTileConfig kU8Config{8, 4, 32, 64, "uint8_t"};
   static constexpr MatrixStoreTileConfig kF16Config{16, 4, 32, 32, "half_t"};
   static constexpr MatrixStoreTileConfig kBF16Config{16, 4, 32, 32,
                                                      "bfloat16_t"};
   static constexpr MatrixStoreTileConfig kF32Config{32, 1, 16, 16, "float"};
   static constexpr MatrixStoreTileConfig kU32Config{32, 1, 16, 16, "uint32_t"};
+  if (dtype == DataType::Int(8)) {
+    return &kS8Config;
+  }
+  if (dtype == DataType::UInt(8)) {
+    return &kU8Config;
+  }
   if (dtype.is_float16()) {
     return &kF16Config;
   }
@@ -905,8 +916,14 @@ std::optional<std::pair<int, int>>
 FindMatrixStoreWarpPartition(int64_t block_mn, int64_t block_k, int num_warps,
                              const MatrixStoreTileConfig &config,
                              const Range &thread_bounds,
-                             const Optional<Layout> &expected_layout,
+                             Optional<Layout> expected_layout,
                              int producer_warp_m = 0, int producer_warp_n = 0) {
+  if (expected_layout.defined()) {
+    const auto *fragment = expected_layout.value().as<FragmentNode>();
+    if (fragment && !fragment->ThreadRange().defined()) {
+      expected_layout = fragment->BindThreadRange(thread_bounds);
+    }
+  }
   std::vector<int> warp_mn_candidates;
   for (int warp_mn = 1; warp_mn <= num_warps; ++warp_mn) {
     if (num_warps % warp_mn == 0) {
@@ -990,7 +1007,7 @@ LayoutMap MatrixStoreNode::InferLayout(const LayoutInferArgs &T,
       block_mn, block_k, num_warps, *config, T.thread_bounds, expected_layout,
       producer.first, producer.second);
   ICHECK(partition.has_value())
-      << "matrix_store source layout does not match any legal gfx946 "
+      << "matrix_store source layout does not match any legal "
       << "matrix_store_" << config->tile_mn << "x" << config->tile_k << "_b"
       << config->elem_bits << " warp partition; producer warp partition=("
       << producer.first << ", " << producer.second << "), fragment tile=("
@@ -1022,8 +1039,8 @@ Stmt MatrixStoreNode::Lower(const LowerArgs &T,
   CheckMatrixStoreDType(src, dst);
   const MatrixStoreTileConfig *config = GetMatrixStoreTileConfig(src->dtype);
   ICHECK(config != nullptr)
-      << "gfx946 matrix_store with trans=True supports only f16/bf16 Alt=4 or "
-         "f32/u32 Alt=1, got dtype="
+      << "matrix_store with trans=True supports i8/u8/f16/bf16 Alt=4 "
+         "and f32/u32 Alt=1, got dtype="
       << src->dtype;
   ICHECK(src->shape.size() >= 2)
       << "matrix_store src must have rank >= 2; M/N tile uses the last two "

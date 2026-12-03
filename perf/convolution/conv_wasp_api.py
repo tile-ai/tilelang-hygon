@@ -10,6 +10,22 @@ import tilelang.hcu.language as T
 from perf.convolution.conv_wasp import _conv_geometry, conv_wasp_persistent
 
 
+def _resolve_hcu_device(device):
+    if not torch.cuda.is_available():
+        raise RuntimeError("WASP convolution requires an HCU gfx946/gfx948 device")
+    selected = (
+        torch.device("cuda", device) if isinstance(device, int) else torch.device(device) if device is not None else torch.device("cuda")
+    )
+    if selected.type != "cuda":
+        raise ValueError("WASP convolution requires a CUDA/HIP device")
+    device_index = selected.index if selected.index is not None else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device_index)
+    arch = getattr(props, "gcnArchName", "").split(":")[0]
+    if arch not in ("gfx946", "gfx948"):
+        raise RuntimeError(f"WASP convolution requires gfx946/gfx948, got {arch!r}")
+    return device_index, props, arch
+
+
 @lru_cache(maxsize=128)
 def _cached_kernel(device_index, nhw, **options):
     # Cache compiled kernels and scalar configuration, never input tensors.
@@ -72,18 +88,7 @@ def get_conv_wasp_kernel(
     if m > 2**31 - 1:
         raise ValueError("WASP output pixel count N*OH*OW must fit in signed 32 bits")
     max_m_align = min(m & -m, 2 * block_M)
-    if not torch.cuda.is_available():
-        raise RuntimeError("WASP convolution requires an HCU gfx946/gfx948 device")
-    selected = (
-        torch.device("cuda", device) if isinstance(device, int) else torch.device(device) if device is not None else torch.device("cuda")
-    )
-    if selected.type != "cuda":
-        raise ValueError("WASP convolution requires a CUDA/HIP device")
-    device_index = selected.index if selected.index is not None else torch.cuda.current_device()
-    props = torch.cuda.get_device_properties(device_index)
-    arch = getattr(props, "gcnArchName", "").split(":")[0]
-    if arch not in ("gfx946", "gfx948"):
-        raise RuntimeError(f"WASP convolution requires gfx946/gfx948, got {arch!r}")
+    device_index, props, arch = _resolve_hcu_device(device)
     if input_bypass_l1 and arch != "gfx948":
         raise ValueError("TLS input bypass_l1 requires gfx948/B1")
     if filter_bypass_l1 and not use_matrix_load_filter and arch != "gfx948":

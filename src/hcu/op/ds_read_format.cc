@@ -42,16 +42,17 @@ static const MlsReadMap kMlsToReadTileB16 = {
     {{16, 64, true, 1}, {16, 32}},  {{16, 64, true, 2}, {16, 32}},
 };
 
-// b8: from mls_ds_traits.hpp (gfx938/gfx946).
+// B8 logical read tiles. Alt4 combines two native reads into a single
+// 64x32 MMAC fragment.
 static const MlsReadMap kMlsToReadTileB8 = {
     {{64, 16, false, 1}, {32, 32}},  {{64, 16, false, 2}, {32, 32}},
-    {{64, 16, false, 4}, {64, 16}},  {{128, 16, false, 1}, {32, 32}},
-    {{128, 16, false, 2}, {32, 32}}, {{128, 16, false, 4}, {64, 16}},
+    {{64, 16, false, 4}, {64, 32}},  {{128, 16, false, 1}, {32, 32}},
+    {{128, 16, false, 2}, {32, 32}}, {{128, 16, false, 4}, {64, 32}},
     {{64, 32, false, 1}, {32, 32}},  {{64, 32, false, 2}, {32, 32}},
-    {{64, 32, false, 4}, {64, 16}},  {{16, 64, true, 1}, {16, 64}},
+    {{64, 32, false, 4}, {64, 32}},  {{16, 64, true, 1}, {16, 64}},
     {{16, 128, true, 1}, {16, 64}},  {{16, 128, true, 2}, {32, 32}},
-    {{16, 128, true, 4}, {32, 32}},  {{32, 64, true, 1}, {16, 64}},
-    {{32, 64, true, 2}, {32, 32}},   {{32, 64, true, 4}, {32, 32}},
+    {{32, 64, true, 1}, {16, 64}},   {{32, 64, true, 2}, {32, 32}},
+    {{32, 64, true, 4}, {64, 32}},
 };
 
 // b4 format path: source and destination are both packed b4.
@@ -112,6 +113,9 @@ std::string DsReadFormatDTypeString(DataType dtype) {
   }
   if (dtype.is_float() && dtype.bits() == 32) {
     return "float";
+  }
+  if (dtype == DataType::Int(8)) {
+    return "int8_t";
   }
   if (dtype.is_uint() && dtype.bits() == 8) {
     return "uint8_t";
@@ -217,10 +221,11 @@ LayoutMap InferLayoutWithGemmDep(const DsReadFormatNode *self,
                                       warp_m, warp_n, warp_k, element_bits,
                                       ds_layout_k_pack, meta->gemm_trans_a);
     }
-  } else if (self->alt_ == 2) {
-    fragment = makeGemmFragmentBHCUInterleave2(
+  } else if (self->alt_ == 2 || self->alt_ == 4) {
+    fragment = MakeGemmFragmentBHCUInterleaved(
         meta->gemm_m, meta->gemm_n, meta->gemm_k, warp_m, warp_n, warp_k,
-        element_bits, ds_layout_k_pack, meta->gemm_trans_b, floors.n_per_warp);
+        element_bits, ds_layout_k_pack, meta->gemm_trans_b, floors.n_per_warp,
+        self->alt_);
   } else {
     ICHECK_EQ(self->alt_, 1)
         << "unsupported GEMM B ds_read_format Alt=" << self->alt_;
@@ -316,10 +321,27 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
   if (completed_)
     return {};
 
+  if (!hcu_linear_ds_read_ && alt_ != 1) {
+    const int bits = src->dtype.bits();
+    ICHECK(alt_ != 4 || bits == 8)
+        << "Alt4 ds_read_format requires an 8-bit LDS format";
+    const bool trans = gemm_dep_.defined()
+                           ? gemm_dep_.value()->trans
+                           : (has_mls_trans_ ? mls_trans_ : true);
+    ICHECK(TargetSupportsHcuMlsDsReadInterleave(T.target, bits, trans, alt_))
+        << "Target does not support the requested "
+        << (trans ? "transposed" : "non-transposed") << " B" << bits << " Alt"
+        << alt_ << " DS read";
+    ICHECK(alt_ != 4 || trans ||
+           TargetSupportsHcuNonTransposedMlsB8Alt4(T.target))
+        << "Non-transposed B8 Alt4 cannot read the default MLS LDS packing";
+  }
+
   LayoutMap result;
   if (gemm_dep_.defined()) {
     result = InferLayoutWithGemmDep(this, gemm_dep_.get(), T);
   } else {
+    ICHECK_NE(alt_, 4) << "Alt4 ds_read_format requires a GEMM B consumer";
     const bool trans = has_mls_trans_ ? mls_trans_ : true;
     int64_t block_mn = *as_const_int(dst->shape[0]);
     int64_t block_k = *as_const_int(dst->shape[1]);
@@ -631,6 +653,7 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   int tile_k = 0;
   int w_mn = 0;
   int w_k = 0;
+  int min_n_per_warp = 0;
   // Mls tile / LdsDesc must follow the *full* LDS write shape.
   DsReadMlsPhysicalInfo info = InferDsReadMlsPhysicalInfo(
       src, ds_trans, block_size, T.target, lds_descriptor_, alt_);
@@ -670,16 +693,24 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   ICHECK_LE(*origin_k_c + read_k, lds_k);
 
   if (gemm_dep_.defined()) {
+    if (alt_ == 4) {
+      ICHECK(lds_physical_bits == 8 &&
+             kMlsToReadTileB8.count({tile_mn, tile_k, ds_trans, alt_}))
+          << "Unsupported Alt4 DS read for LDS atom " << tile_mn << "x"
+          << tile_k << ", trans=" << ds_trans
+          << ", LDS bits=" << lds_physical_bits;
+    }
     const auto *meta = gemm_dep_.get();
     GemmWarpPolicy policy(meta->gemm_policy);
     const bool a_mls_trans = !meta->gemm_trans_a;
     const bool b_mls_trans = meta->gemm_trans_b;
-    hcu::ComputeWarpPartitionHCU(
+    auto floors = hcu::ComputeWarpPartitionHCU(
         *policy.get(), meta->gemm_m, meta->gemm_n, meta->gemm_k,
         meta->gemm_k_pack, reg_bits, block_size, T.target, meta->a_from_mls,
         meta->b_from_mls, a_mls_trans, b_mls_trans, meta->min_m_per_warp,
         meta->min_n_per_warp, meta->gemm_mmac_k, meta->a_lds_descriptor,
         meta->b_lds_descriptor);
+    min_n_per_warp = floors.n_per_warp;
     int warp_m = policy->m_warp;
     int warp_n = policy->n_warp;
     int warp_k_part = policy->k_warp;
@@ -721,8 +752,11 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
          << total_warp << ", " << w_mn << ", " << w_k << ", " << dtype_str
          << ", " << alt_ << ", " << (ds_trans ? "true" : "false")
          << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
-         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits
-         << ">";
+         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits;
+      if (alt_ != 1) {
+        ss << ", " << min_n_per_warp;
+      }
+      ss << ">";
     }
   } else {
     ss << "tl::mls::ds_read_format_tensor_common<tl::sequence<" << lds_mn

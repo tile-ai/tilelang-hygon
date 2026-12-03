@@ -712,11 +712,14 @@ private:
       const bool is_tls = writer.call->op.same_as(TlsImg2ColLoad::Get());
       if (is_tls) {
         const auto tls = Downcast<TlsImg2ColLoad>(ParseOperator(site));
+        const int element_bits = tls->src->dtype.bits();
         int requested_mn = 0, requested_k = 0;
         if (tls->lds_descriptor_.defined()) {
           const auto &desc = tls->lds_descriptor_.value();
-          ICHECK(desc->trans && desc->alt == 1 && desc->physical_bits == 16)
-              << "TLS img2col requires a B16 trans=1 alt=1 LDS descriptor";
+          ICHECK(desc->trans && desc->alt == 1 &&
+                 desc->physical_bits == element_bits)
+              << "TLS img2col requires a B" << element_bits
+              << " trans=1 alt=1 LDS descriptor";
           requested_mn = desc->tile_mn;
           requested_k = desc->tile_k;
           ICHECK(requested_mn > 0 && requested_k > 0);
@@ -725,7 +728,7 @@ private:
         ComputeTlsWarpPartition(mn, k, threads->second, target_,
                                 tls->src->dtype, wm, wk, tile_mn, tile_k,
                                 requested_mn, requested_k);
-        current = MakeMlsLdsDescriptor(tile_mn, tile_k, true, 1, 16);
+        current = MakeMlsLdsDescriptor(tile_mn, tile_k, true, 1, element_bits);
       } else {
         MatrixLoad mls = writer.call->op.same_as(MatrixLoad::Get())
                              ? Downcast<MatrixLoad>(ParseOperator(site))
@@ -763,6 +766,43 @@ private:
     return selected;
   }
 
+  Optional<MlsLdsDescriptor>
+  LookupReaderLdsDescriptor(const DsReadFormatNode &read) const {
+    auto producer = LookupProducerLdsDescriptor(read.src);
+    if (!producer)
+      return {};
+    const auto &desc = producer.value();
+    if (read.alt_ == desc->alt) {
+      // A B8 TLS M32 issue writes the same LDS layout as two M16 issues.
+      // Keep M16 as the Alt1 reader atom so existing M16 slices still work.
+      if (desc->physical_bits == 8 && desc->tile_mn == 32 &&
+          collector_->ProducerIsTlsImg2ColLoad(read.src))
+        return MakeMlsLdsDescriptor(16, desc->tile_k, desc->trans, desc->alt,
+                                    desc->physical_bits);
+      return producer;
+    }
+
+    int tile_mn = desc->tile_mn;
+    if (collector_->ProducerIsTlsImg2ColLoad(read.src)) {
+      // The producer descriptor has already passed the TLS target check.
+      const bool b16_alt2 = desc->physical_bits == 16 && desc->tile_k == 32 &&
+                            (tile_mn == 16 || tile_mn == 32) && read.alt_ == 2;
+      const bool b8_interleaved = desc->physical_bits == 8 &&
+                                  desc->tile_k == 64 &&
+                                  (tile_mn == 16 || tile_mn == 32) &&
+                                  (read.alt_ == 2 || read.alt_ == 4);
+      ICHECK(desc->trans && desc->alt == 1 && (b16_alt2 || b8_interleaved))
+          << "TLS reader alt conflicts with producer LDS descriptor";
+      // The transposed 16x64 and 32x64 B8 atoms use the same byte offset:
+      // (k / 64 * block_mn + mn) * 64 + k % 64. Use the 32x64 reader
+      // template for the interleaved fragment and retain the writer's atom.
+      if (b8_interleaved)
+        tile_mn = 32;
+    }
+    return MakeMlsLdsDescriptor(tile_mn, desc->tile_k, desc->trans, read.alt_,
+                                desc->physical_bits);
+  }
+
   // Follow register-side identity relays to the actual LDS writer. Shared
   // buffers are protocol boundaries; GEMM outputs and ordinary copies cannot
   // inherit a source's physical descriptor. Use statement order when a
@@ -787,12 +827,8 @@ private:
         return {};
       auto producer = ParseOperator(GetRef<Call>(last->call));
       if (const auto *ds = producer.as<DsReadFormatNode>()) {
-        auto descriptor = LookupProducerLdsDescriptor(ds->src);
-        if (!descriptor.defined())
-          return ds->lds_descriptor_;
-        const auto &desc = descriptor.value();
-        return MakeMlsLdsDescriptor(desc->tile_mn, desc->tile_k, desc->trans,
-                                    ds->alt_, desc->physical_bits);
+        auto descriptor = LookupReaderLdsDescriptor(*ds);
+        return descriptor.defined() ? descriptor : ds->lds_descriptor_;
       }
       const auto *copy = producer.as<CopyNode>();
       if (!copy || !IsFragmentBuffer(copy->src) || !IsIdentityCopy(*copy))
@@ -2396,45 +2432,17 @@ private:
       if (from_tls) {
         ICHECK(!ds->hcu_linear_ds_read_)
             << "TLS img2col requires the MLS trans format reader";
-        annotations.Set(attr::kMlsTrans, Integer(1));
-        auto descriptor = LookupProducerLdsDescriptor(ds->src).value();
-        if (ds->alt_ != descriptor->alt) {
-          // gfx946's native TLS-compatible B16 trans atoms have identical
-          // physical descriptors for Alt1/Alt2. Alt2 changes the register
-          // fragment interleave, not the TLS writer or its LDS allocation.
-          // Keep this compatibility explicit rather than relaxing arbitrary
-          // producer/reader descriptor mismatches.
-          ICHECK(ds->alt_ == 2 && descriptor->alt == 1 && descriptor->trans &&
-                 descriptor->physical_bits == 16 && descriptor->tile_k == 32 &&
-                 (descriptor->tile_mn == 16 || descriptor->tile_mn == 32) &&
-                 (GetHcuArchString(target_) == "gfx946" ||
-                  GetHcuArchString(target_) == "gfx948"))
-              << "TLS reader alt conflicts with producer LDS descriptor";
-          descriptor = MakeMlsLdsDescriptor(
-              descriptor->tile_mn, descriptor->tile_k, descriptor->trans,
-              ds->alt_, descriptor->physical_bits);
-        }
-        ICHECK(!ds->lds_descriptor_.defined() ||
-               SameMlsLdsDescriptor(ds->lds_descriptor_.value(), descriptor))
-            << "TLS reader has a conflicting LDS descriptor";
-        ICHECK_EQ(ds->alt_, descriptor->alt)
-            << "TLS reader alt conflicts with producer LDS descriptor";
-        annotations.Set(attr::kMlsLdsDescriptor, descriptor);
         ICHECK(!ds->gemm_dep_.defined() || ds->gemm_dep_.value()->trans)
             << "TLS img2col ds_read_format requires a trans=1 GEMM consumer";
       }
-      if (!from_tls && !ds->hcu_linear_ds_read_) {
-        if (auto descriptor = LookupProducerLdsDescriptor(ds->src)) {
-          const auto &desc = descriptor.value();
-          auto reader_descriptor =
-              MakeMlsLdsDescriptor(desc->tile_mn, desc->tile_k, desc->trans,
-                                   ds->alt_, desc->physical_bits);
+      if (!ds->hcu_linear_ds_read_) {
+        if (auto descriptor = LookupReaderLdsDescriptor(*ds.get())) {
           ICHECK(!ds->lds_descriptor_.defined() ||
                  SameMlsLdsDescriptor(ds->lds_descriptor_.value(),
-                                      reader_descriptor))
+                                      descriptor.value()))
               << "DS reader has a conflicting LDS descriptor";
-          annotations.Set(attr::kMlsLdsDescriptor, reader_descriptor);
-          annotations.Set(attr::kMlsTrans, Integer(desc->trans));
+          annotations.Set(attr::kMlsLdsDescriptor, descriptor.value());
+          annotations.Set(attr::kMlsTrans, Integer(descriptor.value()->trans));
         }
       }
       if (ds->hcu_linear_ds_read_ && mode_ == Mode::kMaterialize &&
@@ -2654,7 +2662,17 @@ private:
         annotations.Set(attr::kHcuADsReadAlt,
                         IntImm(DataType::Int(32), a_ds_read_alt));
       }
-      const int b_ds_read_alt = GetDsReadAlt(gemm->b_);
+      int b_ds_read_alt = GetDsReadAlt(gemm->b_);
+      if (auto value = annotations.Get(attr::kHcuBLdsDescriptor)) {
+        // The LDS descriptor retains the DS read interleave through
+        // register-side identity relays.
+        const int descriptor_alt =
+            Downcast<MlsLdsDescriptor>(value.value())->alt;
+        if (descriptor_alt != 1) {
+          ICHECK(b_ds_read_alt == 1 || b_ds_read_alt == descriptor_alt);
+          b_ds_read_alt = descriptor_alt;
+        }
+      }
       if (b_ds_read_alt != 1) {
         annotations.Set(attr::kHcuBDsReadAlt,
                         IntImm(DataType::Int(32), b_ds_read_alt));
