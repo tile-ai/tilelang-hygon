@@ -533,8 +533,7 @@ private:
     ICHECK(VisitStaticUnroll(op, &analyzer_, [&](const Stmt &body) {
       VisitStmt(body);
       return true;
-    }))
-        << "HCU abarrier cleanup requires static abarrier_init loop bounds";
+    })) << "HCU abarrier cleanup requires static abarrier_init loop bounds";
   }
 
   void VisitStmt_(const IfThenElseNode *op) final {
@@ -674,8 +673,8 @@ private:
     }
     // WDRA and ABarrier cleanup share the same full-CTA rendezvous.
     AttrStmt result = ffi::GetRef<AttrStmt>(op);
-    result.CopyOnWrite()->body =
-        SeqStmt::Flatten(EnsureFinalSharedSync(work), SeqStmt::Flatten(cleanup));
+    result.CopyOnWrite()->body = SeqStmt::Flatten(EnsureFinalSharedSync(work),
+                                                  SeqStmt::Flatten(cleanup));
     return result;
   }
 };
