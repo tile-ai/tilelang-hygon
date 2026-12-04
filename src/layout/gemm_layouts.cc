@@ -602,14 +602,15 @@ Fragment MakeGemmFragmentAHCUInterleave2(int block_m, int block_k,
       ->Repeat({1, num_warp_k}, true, true);
 }
 
-Fragment
-makeGemmFragmentBHCUInterleave2(const int block_m, const int block_n,
-                                const int block_k, const int num_warp_m,
-                                const int num_warp_n, const int num_warp_k,
-                                const int element_size, const int k_pack,
-                                bool transposed, const int min_n_per_warp) {
+Fragment MakeGemmFragmentBHCUInterleaved(
+    const int block_m, const int block_n, const int block_k,
+    const int num_warp_m, const int num_warp_n, const int num_warp_k,
+    const int element_size, const int k_pack, bool transposed,
+    const int min_n_per_warp, const int interleave) {
   ICHECK(element_size == 8 || element_size == 16)
       << "element bitwidth=" << element_size;
+  ICHECK(interleave == 2 || (interleave == 4 && element_size == 8))
+      << "B Alt4 requires B8";
   ICHECK_EQ(k_pack, 1);
   ICHECK_EQ(block_n % min_n_per_warp, 0);
 
@@ -618,29 +619,31 @@ makeGemmFragmentBHCUInterleave2(const int block_m, const int block_n,
   const int warp_n = block_n / warp_n_no_recompute;
   const int n_recompute = num_warp_n / warp_n_no_recompute;
   const int warp_k = block_k / num_warp_k;
-  ICHECK_EQ(warp_n % 32, 0);
+  const int atom_n = 16 * interleave;
+  ICHECK_EQ(warp_n % atom_n, 0);
   const int atom_k = element_size == 8 ? 32 : 16;
   ICHECK_EQ(warp_k % atom_k, 0);
   if (num_warp_k > 1) {
     ICHECK_EQ(n_recompute, 1);
   }
 
-  IterVar n = MakeIterVar("n", 32);
+  IterVar n = MakeIterVar("n", atom_n);
   IterVar k = MakeIterVar("k", atom_k);
   IterVar rep = MakeIterVar("rep", 1);
   const int values_per_lane = element_size == 8 ? 8 : 4;
   PrimExpr forward_thread =
-      16 * FloorDiv(k->var, values_per_lane) + FloorDiv(n->var, 2);
-  PrimExpr forward_index =
-      values_per_lane * FloorMod(n->var, 2) + FloorMod(k->var, values_per_lane);
+      16 * FloorDiv(k->var, values_per_lane) + FloorDiv(n->var, interleave);
+  PrimExpr forward_index = values_per_lane * FloorMod(n->var, interleave) +
+                           FloorMod(k->var, values_per_lane);
   Fragment base_layout(transposed ? ffi::Array<IterVar>{n, k}
                                   : ffi::Array<IterVar>{k, n},
                        {forward_index}, forward_thread, rep);
   base_layout = base_layout->Repeat({1, 1}, false, false);
   Fragment warp_layout =
-      transposed
-          ? base_layout->Repeat({warp_n / 32, warp_k / atom_k}, false, false)
-          : base_layout->Repeat({warp_k / atom_k, warp_n / 32}, false, true);
+      transposed ? base_layout->Repeat({warp_n / atom_n, warp_k / atom_k},
+                                       false, false)
+                 : base_layout->Repeat({warp_k / atom_k, warp_n / atom_n},
+                                       false, true);
   Fragment block_layout =
       transposed ? warp_layout->Replicate(num_warp_m)
                        ->Repeat({warp_n_no_recompute, num_warp_k}, true, false)

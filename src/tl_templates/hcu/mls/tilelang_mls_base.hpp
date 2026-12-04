@@ -602,14 +602,11 @@ mls_store_tile(void *local_src_storage, DataType *p_data,
   static_assert(HcuArch == ::tl::hcu_target_enum::gfx946 ||
                     HcuArch == ::tl::hcu_target_enum::gfx948,
                 "VGPR MLS store is only supported on gfx946/gfx948");
-  static_assert(mls_elem_bits_v<DataType> == 16 ||
-                    mls_elem_bits_v<DataType> == 32,
-                "VGPR MLS store supports only b16 or b32 data");
+  constexpr auto ElementBits = mls_elem_bits_v<DataType>;
   static_assert(Trans, "matrix_store only supports Trans=true");
-  static_assert((mls_elem_bits_v<DataType> == 16 && Alt == 4) ||
-                    (mls_elem_bits_v<DataType> == 32 && Alt == 1),
-                "gfx946 matrix_store requires b16 Alt=4, or b32 Alt=1 with "
-                "Trans=true");
+  static_assert(((ElementBits == 8 || ElementBits == 16) && Alt == 4) ||
+                    (ElementBits == 32 && Alt == 1),
+                "matrix_store requires Alt=4 for B8/B16 or Alt=1 for B32");
 
   constexpr auto BlockSizeMN = BlockSize::at(::tl::number<0>{});
   constexpr auto BlockSizeK = BlockSize::at(::tl::number<1>{});
@@ -619,11 +616,11 @@ mls_store_tile(void *local_src_storage, DataType *p_data,
                     BlockSizeK % (WarpK * TileK) == 0,
                 "VGPR MLS store requires a uniform integral number of atoms "
                 "per warp");
-  static_assert(
-      (mls_elem_bits_v<DataType> == 16 &&
-       ((TileMN == 16 && TileK == 32) || (TileMN == 32 && TileK == 32))) ||
-          (mls_elem_bits_v<DataType> == 32 && TileMN == 16 && TileK == 16),
-      "Unsupported VGPR MLS store atom");
+  static_assert((ElementBits == 8 && TileMN == 32 && TileK == 64) ||
+                    (ElementBits == 16 && ((TileMN == 16 && TileK == 32) ||
+                                           (TileMN == 32 && TileK == 32))) ||
+                    (ElementBits == 32 && TileMN == 16 && TileK == 16),
+                "Unsupported VGPR MLS store atom");
 
   static constexpr bool AtomTrans = Trans;
   using MlsAtom =
@@ -685,11 +682,12 @@ mls_store_tile(void *local_src_storage, DataType *p_data,
           mn_filter, mfmt);
       const auto atom_index = atom_mn * AtomsPerWarpK + atom_k;
       const auto *atom_src = local_src + atom_index * ElementsPerThread;
-      if constexpr (ElementsPerThread == 4 || ElementsPerThread == 8) {
+      if constexpr (ElementsPerThread * sizeof(DataType) == 16) {
         const auto vdata = *reinterpret_cast<const ::tl::int32x4_t *>(atom_src);
         MlsAtom::template store<MOffsetValue, ResourceAlongMN>(
             vdata, rsrc, MOffset, ::tl::bool_constant<ResourceAlongMN>{});
-      } else if constexpr (ElementsPerThread == 16) {
+      } else {
+        static_assert(ElementsPerThread * sizeof(DataType) == 32);
         const auto vdata = *reinterpret_cast<const ::tl::int32x8_t *>(atom_src);
         MlsAtom::template store<MOffsetValue, ResourceAlongMN>(
             vdata, rsrc, MOffset, ::tl::bool_constant<ResourceAlongMN>{});

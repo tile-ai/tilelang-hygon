@@ -30,6 +30,11 @@ bool TargetSupportsHcuWdra(Target target);
 bool TargetSupportsHcuEBarrier(Target target);
 bool TargetSupportsHcuABarrier(Target target);
 bool TargetHasMmacLitLts(Target target);
+// Native MLS DS read instructions with interleave 2 or 4.
+bool TargetSupportsHcuMlsDsReadInterleave(Target target, int element_bits,
+                                          bool trans, int interleave);
+bool TargetSupportsHcuDsReadB8Alt4(Target target, bool trans);
+bool TargetSupportsHcuNonTransposedMlsB8Alt4(Target target);
 std::string GetHcuArchString(Target target);
 bool TargetHcuHasAsyncCopy(Target target);
 bool IsHCUEnableAutoAsyncCopyTarget(Target target);

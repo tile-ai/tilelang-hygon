@@ -1011,6 +1011,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
    */
   void VisitStmt_(const IfThenElseNode *op) final {
     StmtEntry s;
+    const bool divergent =
+        in_device_env() && !AnalyzeExprProperty(op->condition).is_block_uniform;
+    divergent_thread_scope_depth_ += divergent;
     // Track syncs inserted before visiting the if body
     std::unordered_set<const Object *> syncs_before_then;
     std::unordered_set<const Object *> syncs_before_else;
@@ -1036,7 +1039,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       }
 
       s.stmt = op;
-      s.access = Summarize(std::move(scope_.back()), nullptr);
+      s.access = Summarize(std::move(scope_.back()), nullptr, divergent);
       scope_.pop_back();
       // Merge the condition's access summary into the if-statement's access
       // list so the planner can insert a sync before the if when necessary.
@@ -1057,10 +1060,11 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       {
         this->VisitStmt(op->else_case.value());
       }
-      auto v = Summarize(std::move(scope_.back()), nullptr);
+      auto v = Summarize(std::move(scope_.back()), nullptr, divergent);
       scope_.pop_back();
       s.access.insert(s.access.end(), v.begin(), v.end());
     }
+    divergent_thread_scope_depth_ -= divergent;
 
     // Check if any syncs were inserted inside the if-then-else
     std::vector<const Object *> syncs_in_then;
@@ -1151,6 +1155,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
 
   void VisitStmt_(const WhileNode *op) final {
     StmtEntry s;
+    const bool divergent =
+        in_device_env() && !AnalyzeExprProperty(op->condition).is_block_uniform;
+    divergent_thread_scope_depth_ += divergent;
     {
       auto guard = MakeGuard(op->condition);
       allow_append_ = true;
@@ -1163,13 +1170,14 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         this->VisitStmt(op->body);
       }
       s.stmt = op;
-      s.access = Summarize(std::move(scope_.back()), nullptr);
+      s.access = Summarize(std::move(scope_.back()), nullptr, divergent);
       scope_.pop_back();
       if (!cond_access.empty()) {
         s.access.insert(s.access.begin(), cond_access.begin(),
                         cond_access.end());
       }
     }
+    divergent_thread_scope_depth_ -= divergent;
     scope_.back().emplace_back(std::move(s));
   }
 
@@ -1405,7 +1413,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   }
 
   std::vector<AccessEntry> Summarize(std::vector<StmtEntry> seq,
-                                     const ForNode *loop) {
+                                     const ForNode *loop,
+                                     bool exits_divergent_scope = false) {
     // Redirect all "shared.dyn" buffer access to the same buffer var
     // so that the accesses can be planned together.
     Var shared_dyn_buf;
@@ -1552,15 +1561,33 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         }
       }
     }
-    // return the exposed entries, remove unnecessary ones.
-    int sync_count = 0;
-    // head are before first sync, tail are after last sync
-    std::vector<AccessEntry> head, tail;
     AccessEntry esync{.cset = {constr_stack_}};
     esync.threads = this->env_threads();
     esync.type = kSync;
     esync.scope = sync_scope_;
 
+    if (divergent_thread_scope_depth_ > 0) {
+      // A barrier orders accesses among the threads in this branch. Keep all
+      // accesses while summarizing nested loops, since outside readers or
+      // writers may include threads that never reached the barrier. The
+      // barrier itself can be used only within its participating scope.
+      std::vector<AccessEntry> accesses;
+      for (const StmtEntry &s : seq) {
+        if (!exits_divergent_scope && syncs_inserted_.count(s.stmt)) {
+          accesses.push_back(esync);
+        }
+        for (const AccessEntry &acc : s.access) {
+          if (!exits_divergent_scope || acc.type != kSync) {
+            accesses.push_back(acc);
+          }
+        }
+      }
+      return accesses;
+    }
+
+    // Expose only the accesses before the first and after the last barrier.
+    int sync_count = 0;
+    std::vector<AccessEntry> head, tail;
     for (const StmtEntry &s : seq) {
       if (syncs_inserted_.count(s.stmt)) {
         if (sync_count != 0) {
@@ -1612,6 +1639,7 @@ private:
 
   // whether access appending is enabled.
   bool allow_append_{false};
+  int divergent_thread_scope_depth_ = 0;
   // Whether we are in device environment
   bool in_device_env_{false};
   // Nesting depth of tma_load/tma_load_im2col calls

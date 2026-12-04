@@ -850,6 +850,30 @@ def test_partial_sync_floor_div_condition_lowered():
     assert re.search(r'tvm_storage_sync\("shared",\s*\d+,\s*32\)', s), f"Expected a floor-div partial barrier with thread_count=32:\n{s}"
 
 
+def test_partial_sync_preserves_block_dependency():
+    @T.prim_func(private=True)
+    def func(O: T.Buffer((256,), "int32")):
+        S = T.alloc_buffer((64,), "int32", scope="shared.dyn")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx < 64:
+            for i in range(2):
+                S[tx] = tx + i
+                T.evaluate(T.call_intrin("int32", "tirx.tvm_storage_sync", "shared", 3, 64))
+                O[tx] = S[63 - tx]
+                T.evaluate(T.call_intrin("int32", "tirx.tvm_storage_sync", "shared", 3, 64))
+        O[128 + tx] = S[tx % 64]
+
+    target = tvm.target.Target({"kind": "hcu", "mcpu": "gfx946"})
+    mod = tvm.IRModule({"main": func.with_attr("target", target)})
+    result = str(tilelang.transform.ThreadSync("shared.dyn")(mod).script())
+    assert result.count('T.tvm_storage_sync("shared", 3, 64)') == 2, result
+    assert result.count('T.tvm_storage_sync("shared.dyn")') == 1, result
+    assert result.index('T.tvm_storage_sync("shared.dyn")') < result.index("O[128 + tx]"), result
+
+
 def test_unrolled_swizzled_writes_do_not_insert_partial_sync():
     """A common XOR swizzle preserves disjoint unrolled write indices."""
 

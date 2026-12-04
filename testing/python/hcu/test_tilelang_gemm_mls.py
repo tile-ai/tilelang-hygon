@@ -2579,6 +2579,82 @@ def test_matrix_store_b16_standalone_odd_filter(dtype, torch_dtype):
     torch.testing.assert_close(module().cpu(), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(current_hcu_arch_string() != "gfx946", reason="gfx946 B8 store")
+@pytest.mark.parametrize("dtype,torch_dtype,bias", [("int8", torch.int8, 128), ("uint8", torch.uint8, 0)])
+@pytest.mark.parametrize("rows,cols,tile_m,tile_n", [(64, 128, 64, 128), (35, 67, 32, 64)])
+def test_matrix_store_b8_standalone(dtype, torch_dtype, bias, rows, cols, tile_m, tile_n):
+    grid_x, grid_y = tl.cdiv(cols, tile_n), tl.cdiv(rows, tile_m)
+    padded_rows, padded_cols = grid_y * tile_m, grid_x * tile_n
+
+    @T.prim_func
+    def kernel(A: T.Tensor((padded_rows, padded_cols), dtype), C: T.Tensor((rows, cols), dtype)):
+        with T.Kernel(grid_x, grid_y, threads=64) as (bx, by):
+            local = T.alloc_fragment((tile_m, tile_n), dtype)
+            T.copy(A[by * tile_m, bx * tile_n], local)
+            T.matrix_store(local, C[by * tile_m, bx * tile_n])
+
+    module = tl.compile(kernel, out_idx=[], execution_backend="cython")
+    guard_size = 128
+    guard_value = 125
+    backing = torch.full((rows * cols + guard_size,), guard_value, dtype=torch_dtype)
+    device_backing = backing.cuda()
+    data = ((torch.arange(padded_rows)[:, None] * 17 + torch.arange(padded_cols)[None, :] * 13) % 251 - bias).to(torch_dtype)
+    module(data.cuda(), device_backing[: rows * cols].view(rows, cols))
+    actual = device_backing.cpu()
+    torch.testing.assert_close(actual[: rows * cols].view(rows, cols), data[:rows, :cols], atol=0, rtol=0)
+    torch.testing.assert_close(actual[rows * cols :], backing[rows * cols :], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(current_hcu_arch_string() != "gfx946", reason="gfx946 Alt4 B8 store")
+def test_matrix_store_b8_from_alt4_gemm():
+    block_m, block_n, block_k = 64, 128, 64
+    descriptor = tvm.get_global_func("tl.MakeMlsLdsDescriptor")(32, 64, True, 1, 8)
+    mls_annotations = {"tl.mls_lds_descriptor": descriptor}
+    mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": 1}
+
+    @T.prim_func
+    def kernel(
+        A: T.Tensor((block_m, block_k), "int8"),
+        B: T.Tensor((block_n, block_k), "int8"),
+        C: T.Tensor((block_m, block_n), "int8"),
+    ):
+        with T.Kernel(1, threads=256):
+            shared = T.alloc_shared((block_n, block_k), "int8")
+            a = T.alloc_fragment((block_m, block_k), "int8")
+            b = T.alloc_fragment((block_n, block_k), "int8")
+            c = T.alloc_fragment((block_m, block_n), "int32")
+            quantized = T.alloc_fragment((block_m, block_n), "int8")
+            store = T.alloc_fragment((block_m, block_n), "int8")
+            T.matrix_load(B, shared, annotations=mls_annotations)
+            T.ptx_wait_group(0)
+            T.copy(A, a)
+            T.ds_read_format(shared, b, alt=4)
+            T.gemm(a, b, c, transpose_B=True, clear_accum=True, annotations=mmac_annotations)
+            for i, j in T.Parallel(block_m, block_n):
+                biased = T.cast(c[i, j], "float32") * 0.125 + T.cast(j % 13 - 6, "float32")
+                scaled = T.min(T.max(biased, 0.0) * 2.0, 127.0)
+                quantized[i, j] = T.cast(T.call_pure_extern("float32", "nearbyintf", scaled), "int8")
+            T.copy(quantized, store)
+            T.matrix_store(store, C)
+
+    # gfx946 PMD mis-simulates the byte-selected SDWA float-to-int conversion.
+    # Keep the conversion in a full VGPR to exercise the store on PMD.
+    module = tl.compile(
+        kernel,
+        out_idx=[2],
+        execution_backend="cython",
+        pass_configs={tl.PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["-mllvm=-amdgpu-sdwa-peephole=false"]},
+    )
+    source = module.get_kernel_source()
+    assert "mls_store_tile<tl::sequence<64, 128>, tl::sequence<32, 64>, 2, 2, int8_t, 4, true" in source
+    rng = torch.Generator().manual_seed(321)
+    a = torch.randint(-7, 8, (block_m, block_k), dtype=torch.int8, generator=rng)
+    b = torch.randint(-7, 8, (block_n, block_k), dtype=torch.int8, generator=rng)
+    biased = (a.int() @ b.int().T).float() * 0.125 + (torch.arange(block_n) % 13 - 6)
+    expected = (biased.relu() * 2.0).round().clamp(0, 127).to(torch.int8)
+    torch.testing.assert_close(module(a.cuda(), b.cuda()).cpu(), expected, atol=0, rtol=0)
+
+
 def test_matrix_store_reject_non_trans_annotation():
     def store(src, dst):
         call = T.matrix_store(src, dst)

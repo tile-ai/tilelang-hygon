@@ -393,17 +393,17 @@ struct DsreadmFormatAttributeImpl_M32x32_B8_ALT2 {
   }
 };
 
-// DS_S_READ_M64X16_B8_ALT4
-struct DsreadmFormatAttributeImpl_M64x16_B8_ALT4 {
+// Two non-transposed Alt4 reads cover a logical 64x32 B8 tile.
+struct DsreadmFormatAttributeImpl_M64x32_B8_ALT4 {
   static constexpr ::tl::index_t kMN = 64;
-  static constexpr ::tl::index_t kK = 16;
+  static constexpr ::tl::index_t kK = 32;
 
   static constexpr ::tl::index_t kMNStoreLane = 16;
-  static constexpr ::tl::index_t kKStoreLane = 8;
+  static constexpr ::tl::index_t kKStoreLane = 4;
 
   static constexpr ::tl::index_t kMN0StorePerLane = 1;
   static constexpr ::tl::index_t kMN1StorePerLane = 4;
-  static constexpr ::tl::index_t kKStorePerLane = 4;
+  static constexpr ::tl::index_t kKStorePerLane = 8;
 
   static constexpr ::tl::index_t kMNInterleave = 4;
   static constexpr ::tl::index_t kVectorLength =
@@ -413,13 +413,21 @@ struct DsreadmFormatAttributeImpl_M64x16_B8_ALT4 {
   TL_DEVICE void operator()(TL_LDS_ADDR T *smem,
                             ::tl::ext_vector_t<T, kVectorLength> &ret,
                             ::tl::number<offset>) const {
-    // element:0x1, row:0x3, col:0x1, alt:0x2
-    TL_LDS_ADDR unsigned char *ptr =
-        reinterpret_cast<TL_LDS_ADDR unsigned char *>(smem);
-    ret = ::tl::bit_cast<::tl::ext_vector_t<T, kVectorLength>>(
-        __builtin_hcu_ds_read_matrix_trans_format_u8(
-            ptr, offset, static_cast<char>(0x3), static_cast<char>(0x1),
-            static_cast<char>(0x2)));
+    auto *ptr = reinterpret_cast<TL_LDS_ADDR unsigned char *>(smem);
+    // Each instruction reads four K bytes per lane and per OC. Advance by
+    // four 64-byte LDS rows to get the upper half of each MMAC operand.
+    auto low = ::tl::bit_cast<::tl::int32x4_t>(
+        __builtin_hcu_ds_read_matrix_format_u8(ptr, offset, 3, 1, 2));
+    auto high = ::tl::bit_cast<::tl::int32x4_t>(
+        __builtin_hcu_ds_read_matrix_format_u8(ptr, offset + 4 * kMN, 3, 1, 2));
+    // Form each MMAC operand as a 64-bit register pair.
+    using PairVector = ::tl::ext_vector_t<uint64_t, 4>;
+    auto pack = [](int lo, int hi) {
+      return uint64_t(uint32_t(lo)) | (uint64_t(uint32_t(hi)) << 32);
+    };
+    PairVector ordered{pack(low[0], high[0]), pack(low[1], high[1]),
+                       pack(low[2], high[2]), pack(low[3], high[3])};
+    ret = ::tl::bit_cast<::tl::ext_vector_t<T, kVectorLength>>(ordered);
   }
 };
 
@@ -480,6 +488,44 @@ struct DsreadmFormatAttributeImpl_MT32x32_B8_ALT2 {
         __builtin_hcu_ds_read_matrix_trans_format_u8(
             ptr, offset, static_cast<char>(0x2), static_cast<char>(0x2),
             static_cast<char>(0x1)));
+  }
+};
+
+// A pair of transposed Alt4 reads covers a logical 64x32 B8 tile.
+// The first instruction reads OC 0/2, the second OC 1/3 in each lane.
+struct DsreadmFormatAttributeImpl_MT64x32_B8_ALT4 {
+  static constexpr ::tl::index_t kMN = 64;
+  static constexpr ::tl::index_t kK = 32;
+  static constexpr ::tl::index_t kMNStoreLane = 16;
+  static constexpr ::tl::index_t kKStoreLane = 4;
+  static constexpr ::tl::index_t kMN0StorePerLane = 1;
+  static constexpr ::tl::index_t kMN1StorePerLane = 4;
+  static constexpr ::tl::index_t kKStorePerLane = 8;
+  static constexpr ::tl::index_t kMNInterleave = 4;
+  static constexpr ::tl::index_t kVectorLength = 32;
+
+  template <typename T, ::tl::index_t offset>
+  TL_DEVICE void operator()(TL_LDS_ADDR T *smem,
+                            ::tl::ext_vector_t<T, kVectorLength> &ret,
+                            ::tl::number<offset>) const {
+    auto *ptr = reinterpret_cast<TL_LDS_ADDR unsigned char *>(smem);
+    // The 32x64 transposed B8 MLS atom has a 64-byte stride in N.
+    auto even = ::tl::bit_cast<::tl::int32x4_t>(
+        __builtin_hcu_ds_read_matrix_trans_format_u8(ptr, offset, 2, 2, 2));
+    auto odd = ::tl::bit_cast<::tl::int32x4_t>(
+        __builtin_hcu_ds_read_matrix_trans_format_u8(ptr, offset + 64, 2, 2,
+                                                     2));
+    // The native read orders the two K dwords before the second OC.
+    ::tl::int32x8_t ordered;
+    ordered[0] = even[0];
+    ordered[1] = even[1];
+    ordered[2] = odd[0];
+    ordered[3] = odd[1];
+    ordered[4] = even[2];
+    ordered[5] = even[3];
+    ordered[6] = odd[2];
+    ordered[7] = odd[3];
+    ret = ::tl::bit_cast<::tl::ext_vector_t<T, kVectorLength>>(ordered);
   }
 };
 

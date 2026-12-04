@@ -122,27 +122,33 @@ TL_DEVICE void dispatch_img2col_sample(int sample, tls_int4 resource,
       });
 }
 
-// The LDS descriptor, warp coordinates and repeated-load policy are exactly
-// those used by matrix_load(trans=true). A TLS issue fetches 32 B16 channels.
-// A logical MLS 16x64 atom is filled by two TLS 16x32 issues at descriptor
-// offsets.
-template <int N, int H, int W, int C, typename BlockSize, typename MlsTileSize,
-          int WarpM, int WarpK, ::tl::hcu_target_enum Arch, int FilterSize,
-          int Padding, int Stride, int Dilation, bool OobFill,
-          int SampleNum = 1, bool IsFilter = false,
-          bool CheckSampleBounds = true, bool BypassL1 = false>
-struct img2col_load_state_b16 {
+// Use the transposed MLS LDS descriptor and warp partition. Both element
+// widths transfer a 64-byte channel group per pixel.
+template <typename Element, int N, int H, int W, int C, typename BlockSize,
+          typename MlsTileSize, int WarpM, int WarpK,
+          ::tl::hcu_target_enum Arch, int FilterSize, int Padding, int Stride,
+          int Dilation, bool OobFill, int SampleNum, bool IsFilter,
+          bool CheckSampleBounds, bool BypassL1>
+struct img2col_load_state {
+  static constexpr int ElementBytes = sizeof(Element);
+  static_assert(ElementBytes == 1 || ElementBytes == 2);
+  static constexpr int ChannelsPerRequest = 64 / ElementBytes;
+  static constexpr int TensorFormat = ElementBytes == 1 ? 3 : 2;
+  static constexpr int ChannelEncoding = ElementBytes == 1 ? 2 : 1;
   using MlsBase = ::tl::mls::tilelang_mls_base<BlockSize, MlsTileSize, WarpM,
-                                               WarpK, half_t, 1, true, Arch>;
+                                               WarpK, Element, 1, true, Arch>;
   static constexpr int TileM = MlsTileSize::at(::tl::number<0>{});
   static constexpr int TileK = MlsTileSize::at(::tl::number<1>{});
   static constexpr int TotalK = BlockSize::at(::tl::number<1>{});
   static_assert(SampleNum > 0 && TotalK % SampleNum == 0);
   static constexpr int SampleK = TotalK / SampleNum;
-  static_assert(SampleK >= 32 && SampleK % 32 == 0);
-  static_assert(TileM == 16 || TileM == 32);
-  static_assert(TileK == 32 || (TileM == 16 && TileK == 64));
-  static constexpr int Requests = MlsBase::NumWarpAccess * (TileK / 32);
+  static_assert(SampleK >= ChannelsPerRequest &&
+                SampleK % ChannelsPerRequest == 0);
+  static_assert((TileM == 16 || TileM == 32) &&
+                (TileK == ChannelsPerRequest ||
+                 (ElementBytes == 2 && TileM == 16 && TileK == 64)));
+  static constexpr int RequestsPerTile = TileK / ChannelsPerRequest;
+  static constexpr int Requests = MlsBase::NumWarpAccess * RequestsPerTile;
   static constexpr int OH =
       IsFilter
           ? 1
@@ -158,9 +164,9 @@ struct img2col_load_state_b16 {
 
   // Setup has no memory accesses or synchronization. Cache only state that
   // does not depend on the reduction channel/sample or pipeline destination.
-  TL_DEVICE img2col_load_state_b16(const void *src, int ox, int oy, int on,
-                                   int warp_id_offset, int runtime_n = N,
-                                   int runtime_h = H, int runtime_w = W) {
+  TL_DEVICE img2col_load_state(const void *src, int ox, int oy, int on,
+                               int warp_id_offset, int runtime_n = N,
+                               int runtime_h = H, int runtime_w = W) {
     constexpr auto desc = MlsBase::get_tile_lds_desc();
     // Runtime tensor extents are uniform launch arguments. Scalarizing them
     // again would create unnecessary VGPR copies across the producer fork.
@@ -193,7 +199,7 @@ struct img2col_load_state_b16 {
     const uintptr_t address = reinterpret_cast<uintptr_t>(src);
     resource_ = {static_cast<int>(address),
                  static_cast<int>((address >> 32) & 0xffffu) | (1 << 25) |
-                     (1 << 26) | (2 << 28) |
+                     (1 << 26) | (TensorFormat << 28) |
                      (IsFilter ? static_cast<int>(0x80000000u) : 0),
                  (w_length << 16) | C, (n_length << 16) | h_length};
     // Reuse the existing coordinate adaptor without constructing a global MLS
@@ -220,21 +226,38 @@ struct img2col_load_state_b16 {
       // Runtime H/W need only two quotient/remainder pairs. Retain constant
       // division by H*W for the existing static specialization.
       const int n = H && W ? pixel / (output_h * output_w) : row / output_h;
-      ::tl::static_for<0, TileK / 32, 1>{}([&](auto channel_group) {
-        const int dst_k = k + channel_group * 32;
-        constexpr int index = issue.value * (TileK / 32) + channel_group.value;
+      int spatial = IsFilter ? 0 : (y << 16) | x;
+      int batch_or_channel = IsFilter ? output_channel + m : n;
+      if constexpr (ElementBytes == 1 && !IsFilter) {
+        // Keep cached B8 sampler coordinates in SGPRs even when LLVM uses
+        // vector instructions to compute the wave-uniform div/rem.
+        spatial = __builtin_amdgcn_readfirstlane(spatial);
+        batch_or_channel = __builtin_amdgcn_readfirstlane(batch_or_channel);
+        asm volatile("" : "+s"(spatial), "+s"(batch_or_channel));
+      }
+      ::tl::static_for<0, RequestsPerTile, 1>{}([&](auto channel_group) {
+        const int dst_k = k + channel_group * ChannelsPerRequest;
+        constexpr int index =
+            issue.value * RequestsPerTile + channel_group.value;
         sample_offsets_[index] = dst_k / SampleK;
-        const int channel = (dst_k % SampleK) / 32;
-        samplers_[index] = {IsFilter ? 0 : (y << 16) | x,
-                            (1 << 27) | (channel << 16) |
-                                (IsFilter ? output_channel + m : n),
+        const int channel = (dst_k % SampleK) / ChannelsPerRequest;
+        samplers_[index] = {spatial,
+                            (ChannelEncoding << 27) | (channel << 16) |
+                                batch_or_channel,
                             (TileM == 32 ? 1 : 0) | ((Stride - 1) << 3) |
                                 ((Dilation - 1) << 6) | (Padding << 8) |
                                 (1 << 10) | ((FilterSize / 2) << 13),
                             OobFill ? (1 << 3) : 0};
-        const int offset =
-            desc.calculate_offset(::tl::make_multi_index(m, dst_k)) * 2;
-        lds_offsets_[index] = __builtin_amdgcn_readfirstlane(offset);
+        int offset = desc.calculate_offset(::tl::make_multi_index(m, dst_k)) *
+                     ElementBytes;
+        if constexpr (ElementBytes == 1) {
+          // The offset depends only on the workgroup wave and the request.
+          // Keep it scalar across the K loop without a VGPR round trip.
+          asm("" : "+s"(offset));
+        } else {
+          offset = __builtin_amdgcn_readfirstlane(offset);
+        }
+        lds_offsets_[index] = offset;
       });
     });
   }
@@ -283,6 +306,26 @@ struct img2col_load_state_b16 {
   }
 };
 
+template <int N, int H, int W, int C, typename BlockSize, typename MlsTileSize,
+          int WarpM, int WarpK, ::tl::hcu_target_enum Arch, int FilterSize,
+          int Padding, int Stride, int Dilation, bool OobFill,
+          int SampleNum = 1, bool IsFilter = false,
+          bool CheckSampleBounds = true, bool BypassL1 = false>
+using img2col_load_state_b16 =
+    img2col_load_state<half_t, N, H, W, C, BlockSize, MlsTileSize, WarpM, WarpK,
+                       Arch, FilterSize, Padding, Stride, Dilation, OobFill,
+                       SampleNum, IsFilter, CheckSampleBounds, BypassL1>;
+
+template <int N, int H, int W, int C, typename BlockSize, typename MlsTileSize,
+          int WarpM, int WarpK, ::tl::hcu_target_enum Arch, int FilterSize,
+          int Padding, int Stride, int Dilation, bool OobFill,
+          int SampleNum = 1, bool IsFilter = false,
+          bool CheckSampleBounds = true, bool BypassL1 = false>
+using img2col_load_state_b8 =
+    img2col_load_state<int8_t, N, H, W, C, BlockSize, MlsTileSize, WarpM, WarpK,
+                       Arch, FilterSize, Padding, Stride, Dilation, OobFill,
+                       SampleNum, IsFilter, CheckSampleBounds, BypassL1>;
+
 // Unhoisted fallback for effectful origins and direct C++ callers. It uses the
 // identical setup/issue protocol and never inserts a wait or commit.
 template <int N, int H, int W, int C, typename BlockSize, typename MlsTileSize,
@@ -297,6 +340,22 @@ TL_DEVICE void img2col_load_b16(const void *src, void *dst_lds, int ox, int oy,
   img2col_load_state_b16<N, H, W, C, BlockSize, MlsTileSize, WarpM, WarpK, Arch,
                          FilterSize, Padding, Stride, Dilation, OobFill,
                          SampleNum, IsFilter, CheckSampleBounds, BypassL1>
+      state(src, ox, oy, on, warp_id_offset, runtime_n, runtime_h, runtime_w);
+  state.issue(dst_lds, coffset, sample_idx);
+}
+
+template <int N, int H, int W, int C, typename BlockSize, typename MlsTileSize,
+          int WarpM, int WarpK, ::tl::hcu_target_enum Arch, int FilterSize,
+          int Padding, int Stride, int Dilation, bool OobFill,
+          int SampleNum = 1, bool IsFilter = false,
+          bool CheckSampleBounds = true, bool BypassL1 = false>
+TL_DEVICE void img2col_load_b8(const void *src, void *dst_lds, int ox, int oy,
+                               int on, int coffset, int sample_idx,
+                               int warp_id_offset, int runtime_n = N,
+                               int runtime_h = H, int runtime_w = W) {
+  img2col_load_state_b8<N, H, W, C, BlockSize, MlsTileSize, WarpM, WarpK, Arch,
+                        FilterSize, Padding, Stride, Dilation, OobFill,
+                        SampleNum, IsFilter, CheckSampleBounds, BypassL1>
       state(src, ox, oy, on, warp_id_offset, runtime_n, runtime_h, runtime_w);
   state.issue(dst_lds, coffset, sample_idx);
 }

@@ -1546,19 +1546,15 @@ private:
       forward_first_k_[key] = first_coord;
     }
     if (transparent_inside_fast) {
-      PrimExpr loop_step =
-          g0.inner->step.defined()
-              ? g0.inner->step.value()
-              : PrimExpr(tirx::make_const(g0.inner->loop_var.dtype(), 1));
-      PrimExpr next_iteration_first =
-          Substitute(g0.loop.front()->args[coord_arg],
-                     {{g0.inner->loop_var, g0.inner->loop_var + loop_step}});
-      PrimExpr wrap_delta = analyzer.Simplify(next_iteration_first -
-                                              g0.loop.back()->args[coord_arg]);
+      // A nested invariant loop can issue this load repeatedly at the same
+      // coordinate. Advance once at the end of the fast-axis iteration.
+      const CallNode *last = g0.loop.back();
       forward_moves_after_loop_[g0.inner].push_back(
-          {key, wrap_delta, next_iteration_first,
-           g0.tail.empty() ? refresh_for(g0.loop.front())
-                           : std::string("true")});
+          {key, forward_delta_after_.at(last), forward_next_k_after_.at(last),
+           forward_move_filter_args_.at(last)});
+      forward_delta_after_.erase(last);
+      forward_next_k_after_.erase(last);
+      forward_move_filter_args_.erase(last);
     }
     if (window_depth >= 0) {
       PrimExpr mn = inner_is_mn ? first_coord : representative->args[5];

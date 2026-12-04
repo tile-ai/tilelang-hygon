@@ -86,7 +86,7 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x16_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 1> {
@@ -98,7 +98,7 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 1> {
@@ -110,7 +110,7 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <>
@@ -129,22 +129,12 @@ struct mls_ds_traits<tl::mls::gfx938_mls_16x128_trans_b8, 8, 8, 8, 2> {
 };
 
 template <>
-struct mls_ds_traits<tl::mls::gfx938_mls_16x128_trans_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
-};
-
-template <>
 struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 1> {
   using Type = DsreadmFormatDispatcher<1, 16, 64, 1, true>;
 };
 
 template <>
 struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 2> {
-  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
-};
-
-template <>
-struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 4> {
   using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
 };
 
@@ -209,7 +199,7 @@ template <> struct mls_ds_traits<tl::mls::gfx946_mls_64x16_b8, 8, 8, 8, 2> {
 
 // gfx946 non-trans b8 packed shapes share the same ds_read_format mapping.
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_64x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_128x16_b8, 8, 8, 8, 1> {
@@ -221,7 +211,7 @@ template <> struct mls_ds_traits<tl::mls::gfx946_mls_128x16_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_128x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_64x32_b8, 8, 8, 8, 1> {
@@ -233,7 +223,7 @@ template <> struct mls_ds_traits<tl::mls::gfx946_mls_64x32_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_64x32_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 16, 4, false>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
 };
 
 template <>
@@ -252,11 +242,6 @@ struct mls_ds_traits<tl::mls::gfx946_mls_16x128_trans_b8, 8, 8, 8, 2> {
 };
 
 template <>
-struct mls_ds_traits<tl::mls::gfx946_mls_16x128_trans_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
-};
-
-template <>
 struct mls_ds_traits<tl::mls::gfx946_mls_32x64_trans_b8, 8, 8, 8, 1> {
   using Type = DsreadmFormatDispatcher<1, 16, 64, 1, true>;
 };
@@ -268,7 +253,7 @@ struct mls_ds_traits<tl::mls::gfx946_mls_32x64_trans_b8, 8, 8, 8, 2> {
 
 template <>
 struct mls_ds_traits<tl::mls::gfx946_mls_32x64_trans_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
+  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, true>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx946_mls_128x16_b4, 4, 4, 4, 1> {

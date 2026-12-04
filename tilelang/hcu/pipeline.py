@@ -53,8 +53,8 @@ def HCUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # fragment.
     mod = tilelang.hcu.transform.MaterializeRegisterPipelineStages()(mod)
     mod = tilelang.transform.InjectSoftwarePipeline()(mod)
-    # Pipelines own their groups; standalone/stage0 async loads retain per-op
-    # commits and need a wait before LDS consumption. ThreadSync adds barriers.
+    # Plan waits for standalone copies, including loops that fell back to
+    # serial execution. Pipeline-managed groups already have waits.
     mod = tilelang.hcu.transform.InjectAsyncCopyWait()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.hcu.transform.PlanScaleBufferLayout()(mod)

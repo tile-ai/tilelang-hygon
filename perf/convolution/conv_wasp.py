@@ -79,13 +79,22 @@ TL_DEVICE ::tl::index_t scoped_k_base(::tl::index_t value) {
   return value;
 }
 
+template <int Tile>
+TL_DEVICE int scalar_store_filter(int excess) {
+  const int uniform = __builtin_amdgcn_readfirstlane(excess);
+  int clipped;
+  asm("s_max_i32 %0, %1, 0\n\ts_min_i32 %0, %0, %2"
+      : "=&s"(clipped) : "s"(uniform), "n"(Tile));
+  return clipped;
+}
+
 // Kernel-local FP32 LTS C fragment -> B16 Alt4 store. Both consumer groups
 // use the existing 2x2 wave partition for all supported BM/BN=128/256 tiles.
 // BlockM is one consumer's half of block_M. All fragment indexing is static;
 // global origins and bounds are supplied anew for each persistent tile.
-template <int BlockM, int BlockN, int AtomsPerBatch, bool CheckM, bool CheckN>
-TL_DEVICE void pack_store(const float *src, ::tl::half_t *dst, int stride,
-                          int rows, int m_base, int n_base, int wave_base) {
+template <int BlockM, int BlockN, int AtomsPerBatch, bool CheckM, bool CheckN, bool ScalarFilters = false, typename Convert>
+TL_DEVICE void pack_store_converted(::tl::half_t *dst, int stride, int rows,
+                                    int m_base, int n_base, int wave_base, Convert convert) {
   static_assert(BlockM == 64 || BlockM == 128);
   static_assert(BlockN == 128 || BlockN == 256);
   static_assert(AtomsPerBatch == 2);
@@ -95,6 +104,12 @@ TL_DEVICE void pack_store(const float *src, ::tl::half_t *dst, int stride,
   static_assert(Atoms % AtomsPerBatch == 0);
   const int wave = ::tl::get_warp_id() - wave_base;
   const int wm = wave % 2, wn = wave / 2;
+  auto boundary_filter = [](int excess) {
+    if constexpr (ScalarFilters)
+      return scalar_store_filter<32>(excess);
+    else
+      return ::tl::max(0, ::tl::min(32, excess));
+  };
   ::tl::half_t packed[16 * AtomsPerBatch];
   ::tl::static_for<0, Atoms / AtomsPerBatch, 1>{}([&](auto batch) {
     ::tl::static_for<0, AtomsPerBatch * 16, 1>{}([&](auto j) {
@@ -106,14 +121,14 @@ TL_DEVICE void pack_store(const float *src, ::tl::half_t *dst, int stride,
                            + ((i % 16) / 8) * (8 * AtomCols)
                            + ((i % row_span) / 16) * 8
                            + (i % 2) * 4 + ((i % 8) / 2);
-      packed[j.value] = static_cast<::tl::half_t>(src[source]);
+      packed[j.value] = convert(::tl::number<source>{}, ::tl::number<i>{});
     });
     ::tl::static_for<0, AtomsPerBatch, 1>{}([&](auto j) {
       constexpr int atom = batch.value * AtomsPerBatch + j.value;
       const int m = m_base + wm * WaveM + (atom / AtomCols) * 32;
       const int n = n_base + wn * WaveN + (atom % AtomCols) * 32;
-      const int mf = CheckM ? ::tl::max(0, ::tl::min(32, m + 32 - rows)) : 0;
-      const int nf = CheckN ? ::tl::max(0, ::tl::min(32, n + 32 - stride)) : 0;
+      const int mf = CheckM ? boundary_filter(m + 32 - rows) : 0;
+      const int nf = CheckN ? boundary_filter(n + 32 - stride) : 0;
       const auto resource = ::tl::mls::make_mls_resource(
           static_cast<const void *>(dst + static_cast<int64_t>(m) * stride + n),
           stride, nf, mf, ::tl::mls::detail::mfmt_traits<4>::value);
@@ -123,6 +138,14 @@ TL_DEVICE void pack_store(const float *src, ::tl::half_t *dst, int stride,
     // Compiler scheduling constraint only; emits no GPU instruction or wait.
     __builtin_amdgcn_sched_barrier(0);
   });
+}
+
+template <int BlockM, int BlockN, int AtomsPerBatch, bool CheckM, bool CheckN>
+TL_DEVICE void pack_store(const float *src, ::tl::half_t *dst, int stride,
+                          int rows, int m_base, int n_base, int wave_base) {
+  pack_store_converted<BlockM, BlockN, AtomsPerBatch, CheckM, CheckN>(
+      dst, stride, rows, m_base, n_base, wave_base,
+      [&](auto source, auto) { return static_cast<::tl::half_t>(src[source.value]); });
 }
 }
 """

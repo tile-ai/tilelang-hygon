@@ -26,7 +26,7 @@ namespace {
 using namespace tirx;
 using namespace ffi;
 
-constexpr const char *kLoadPrefix = "tl::tls::img2col_load_b16<";
+constexpr const char *kLoadPrefix = "tl::tls::img2col_load_b";
 
 // address_of(BufferLoad) evaluates the index, not the pointed-to element.
 // SideEffect normally includes that syntactic BufferLoad as a memory read.
@@ -167,7 +167,7 @@ private:
           return {stmt, {}};
       }
       const std::string sym = call->args[0].as<StringImmNode>()->value;
-      const std::string type = "tl::tls::img2col_load_state_b16<" +
+      const std::string type = "tl::tls::img2col_load_state_b" +
                                sym.substr(std::strlen(kLoadPrefix));
       const std::string name = "_tl_tls_resource_" + std::to_string(counter_++);
       Array<PrimExpr> init_args{

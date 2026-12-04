@@ -20,12 +20,15 @@ def _program(kind, loop="none", explicit_wait=False, threads=64):
             T.filter_load(W, shared)
         elif kind == "mls":
             T.matrix_load(A, shared)
+        elif kind == "parallel_async":
+            for i, j in T.Parallel(32, 32, prefer_async=True):
+                shared[i, j] = A[i, j]
         else:
             T.async_copy(A, shared)
         if explicit_wait:
             T.ptx_wait_group(0)
             T.sync_threads()
-        if kind == "async_copy":
+        if kind in {"async_copy", "parallel_async"}:
             T.copy(shared, fragment)
         else:
             T.ds_read_format(shared, fragment)
@@ -56,7 +59,7 @@ def _program(kind, loop="none", explicit_wait=False, threads=64):
     return main
 
 
-@pytest.mark.parametrize("kind", ["img2col", "filter", "mls", "async_copy"])
+@pytest.mark.parametrize("kind", ["img2col", "filter", "mls", "async_copy", "parallel_async"])
 @pytest.mark.parametrize("loop", ["none", "serial", "stage0", "unroll"])
 @pytest.mark.parametrize("explicit_wait", [False, True])
 def test_standalone_wait_and_barrier(kind, loop, explicit_wait):
@@ -70,6 +73,46 @@ def test_standalone_wait_and_barrier(kind, loop, explicit_wait):
     # Explicit wait+barrier and inferred wait+barrier must have identical edges.
     assert len(re.findall(r"tl::cp_async_wait<0>\(\);\s*__syncthreads\(\);", source)) == expected
     assert not re.search(r"__syncthreads\(\);\s*__syncthreads\(\);", source)
+
+
+def test_same_stage_pipeline_fallback_wait():
+    @T.prim_func
+    def main(A: T.Tensor((3, 32, 32), "float16"), O: T.Tensor((3, 32, 32), "float16")):
+        with T.Kernel(1, threads=64):
+            shared = T.alloc_shared((32, 32), "float16")
+            fragment = T.alloc_fragment((32, 32), "float16")
+            for i in T.Pipelined(3, order=[0, 1, 2], stage=[0, 0, 0]):
+                T.matrix_load(A[i, :, :], shared)
+                T.ds_read_format(shared, fragment)
+                T.copy(fragment, O[i, :, :])
+
+    target = tvm.target.Target({"kind": "hcu", "mcpu": "gfx946"})
+    with target:
+        source = tl.lower(main, target=target, enable_device_compile=False).kernel_source
+    assert source.count("tl::cp_async_commit()") == 1
+    assert source.count("tl::cp_async_wait<0>()") == 1
+    assert re.search(r"cp_async_commit\(\);\s*tl::cp_async_wait<0>\(\);\s*__syncthreads\(\);\s*tl::mls::ds_read_format", source)
+
+
+@pytest.mark.parametrize("access", ["r", "w"])
+def test_parallel_async_wait_before_shared_access_ptr(access):
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float16")):
+        with T.Kernel(1, threads=64):
+            shared = T.alloc_shared((256,), "float16")
+            other = T.alloc_shared((256,), "float16")
+            for i in T.Parallel(256, prefer_async=True):
+                shared[i] = A[i]
+            T.evaluate(T.call_extern("int32", "write_other_lds", other.access_ptr("w")))
+            T.evaluate(T.call_extern("int32", "access_copied_lds", shared.access_ptr(access)))
+
+    target = tvm.target.Target({"kind": "hcu", "mcpu": "gfx946"})
+    with target:
+        source = tl.lower(main, target=target, enable_device_compile=False).kernel_source
+    assert source.count("tl::cp_async_commit()") == 1
+    assert source.count("tl::cp_async_wait<0>()") == 1
+    assert source.index("tl::cp_async_commit()") < source.index("write_other_lds(")
+    assert source.index("write_other_lds(") < source.index("tl::cp_async_wait<0>()") < source.index("access_copied_lds(")
 
 
 @pytest.mark.parametrize("kind", ["img2col", "filter", "mls", "async_copy"])

@@ -283,6 +283,15 @@ struct gfx946_mls_32x64_trans_b8 {
                                          moffset, true, r, false, false, bps);
     }
   }
+
+  template <::tl::index_t moffset, bool r, bool glc = false, bool slc = false>
+  TL_DEVICE static void
+  store(const ::tl::int32x8_t &vdata, const ::tl::int32x4_t &rsrc,
+        ::tl::number<moffset>, ::tl::bool_constant<r>,
+        ::tl::bool_constant<glc> = {}, ::tl::bool_constant<slc> = {}) {
+    __builtin_hcu_matrix_store_64x32_b8(vdata, rsrc, moffset, true, r, glc,
+                                        slc);
+  }
 };
 
 struct gfx946_mls_128x16_b8 {
