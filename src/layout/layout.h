@@ -448,11 +448,11 @@ Fragment MakeGemmFragmentAHCUInterleave2(int block_m, int block_k,
                                          int num_warp_k, int element_size,
                                          int k_pack, bool transposed);
 
-Fragment makeGemmFragmentBHCUInterleave2(
+Fragment MakeGemmFragmentBHCUInterleaved(
     const int block_m, const int block_n, const int block_k,
     const int num_warp_m, const int num_warp_n, const int num_warp_k,
-    const int element_size, const int k_pack, bool transposed = false,
-    const int min_n_per_warp = 32);
+    const int element_size, const int k_pack, bool transposed,
+    const int min_n_per_warp, const int interleave);
 
 Fragment makeDsReadFormatFragmentHCU(const int block_mn, const int block_k,
                                      const int num_warp_mn,

@@ -809,6 +809,9 @@ def test_gemm_blockscaled_async_scale_with_user_thread_scope(scale_load_mode):
     source = kernel.get_kernel_source()
     assert "cp_async_gs<4>" in source
     assert "threadIdx.x) < 64" in source
+    assert source.count("tl::cp_async_commit()") == 2
+    assert source.count("tl::cp_async_wait<0>()") == 1
+    assert re.search(r"\n  }\s+tl::cp_async_wait<0>\(\);\s+__syncthreads\(\);\s+tl::hcu::ds_scale_copy<", source)
 
 
 @requires_blockscaled
@@ -832,8 +835,9 @@ def test_gemm_blockscaled_preferred_async_parallel_scale_uses_linear_mn_inner():
     assert re.search(r"mmac_scale_fp4_body<[^>]+, 64, -?\d+, tl::hcu::ScaleRowLayout<", source)
 
 
-def _make_scale_pipeline_program(num_stages, *, use_scale_view=False, prefer_async=True):
-    m = n = 256
+def _make_scale_pipeline_program(num_stages, *, use_scale_view=False, prefer_async=True, scoped_copy=False):
+    m = n = 64 if scoped_copy else 256
+    threads = 128 if scoped_copy else 256
     k = 512
     block_k = 128
     scale_k = block_k // 32
@@ -846,7 +850,7 @@ def _make_scale_pipeline_program(num_stages, *, use_scale_view=False, prefer_asy
         ScaleB: T.Tensor((k // 32, n), "uint8"),
         C: T.Tensor((m, n), "float32"),
     ):
-        with T.Kernel(1, threads=256):
+        with T.Kernel(1, threads=threads):
             A_shared = T.alloc_shared((m, block_k), "float4_e2m1fn")
             B_shared = T.alloc_shared((n, block_k), "float4_e2m1fn")
             ScaleA_lds = T.alloc_shared((scale_k, m), "uint8")
@@ -859,10 +863,17 @@ def _make_scale_pipeline_program(num_stages, *, use_scale_view=False, prefer_asy
                 T.copy(A[0, ko * block_k], A_shared, prefer_instruction="matrix_load")
                 T.copy(B[0, ko * block_k], B_shared, prefer_instruction="matrix_load")
                 if prefer_async:
-                    with T.Parallel(scale_k, m, prefer_async=True) as (sk, sm):
-                        ScaleA_lds[sk, sm] = ScaleA[ko * scale_k + sk, sm]
-                    with T.Parallel(scale_k, n, prefer_async=True) as (sk, sn):
-                        ScaleB_lds[sk, sn] = ScaleB[ko * scale_k + sk, sn]
+                    if scoped_copy:
+                        if T.get_thread_binding() < 64:
+                            with T.Parallel(scale_k, m, prefer_async=True) as (sk, sm):
+                                ScaleA_lds[sk, sm] = ScaleA[ko * scale_k + sk, sm]
+                            with T.Parallel(scale_k, n, prefer_async=True) as (sk, sn):
+                                ScaleB_lds[sk, sn] = ScaleB[ko * scale_k + sk, sn]
+                    else:
+                        with T.Parallel(scale_k, m, prefer_async=True) as (sk, sm):
+                            ScaleA_lds[sk, sm] = ScaleA[ko * scale_k + sk, sm]
+                        with T.Parallel(scale_k, n, prefer_async=True) as (sk, sn):
+                            ScaleB_lds[sk, sn] = ScaleB[ko * scale_k + sk, sn]
                 else:
                     T.copy(ScaleA[ko * scale_k, 0], ScaleA_lds)
                     T.copy(ScaleB[ko * scale_k, 0], ScaleB_lds)
@@ -900,14 +911,18 @@ def _make_scale_pipeline_program(num_stages, *, use_scale_view=False, prefer_asy
 
 
 @requires_blockscaled
-@pytest.mark.parametrize("use_scale_view", [False, True], ids=["plain", "scale_view"])
+@pytest.mark.parametrize(
+    "use_scale_view,scoped_copy",
+    [(False, False), (True, False), (False, True)],
+    ids=["plain", "scale_view", "scoped_copy"],
+)
 @pytest.mark.parametrize("num_stages", [1, 2], ids=["stage1", "stage2"])
-def test_gemm_blockscaled_preferred_async_scale_pipeline_syncs(use_scale_view, num_stages):
+def test_gemm_blockscaled_preferred_async_scale_pipeline_syncs(use_scale_view, scoped_copy, num_stages):
     """Managed scale copies have the expected waits/syncs and numerical result."""
-    m = n = 256
+    m = n = 64 if scoped_copy else 256
     k = 512
     gran_k = 32
-    main = _make_scale_pipeline_program(num_stages, use_scale_view=use_scale_view)
+    main = _make_scale_pipeline_program(num_stages, use_scale_view=use_scale_view, scoped_copy=scoped_copy)
     captures = {}
 
     @tvm.ir.instrument.pass_instrument
@@ -967,6 +982,10 @@ def test_gemm_blockscaled_preferred_async_scale_pipeline_syncs(use_scale_view, n
     )
 
     kernel = tl.compile(main, out_idx=[4])
+    if scoped_copy:
+        source = kernel.get_kernel_source()
+        first_read = source.index("tl::hcu::ds_scale_copy<")
+        assert re.search(r"tl::cp_async_wait<\d+>\(\);\s+__syncthreads\(\);\s*$", source[:first_read])
     A_logical, B_logical, A, B = _make_fp4_inputs(m, n, k)
     ScaleA, ScaleB = _make_e8m0_scales(k // gran_k, m, n)
     scale_m = torch.arange(m, device=ScaleA.device)
@@ -990,6 +1009,43 @@ def test_gemm_blockscaled_preferred_async_scale_pipeline_syncs(use_scale_view, n
         sf_b_granularity_k=gran_k,
     )
     _check_blockscaled_out(lib_out.cpu(), ref)
+
+
+@requires_blockscaled
+@pytest.mark.parametrize(
+    "thread_limit,iteration_offset,copy_width,masked,promoted",
+    [
+        pytest.param(64, 0, 64, False, True, id="fixed_wave"),
+        pytest.param(96, 0, 64, False, False, id="partial_wave"),
+        pytest.param(64, 64, 64, False, False, id="varying_wave"),
+        pytest.param(64, 0, 32, False, False, id="partial_tile"),
+        pytest.param(64, 0, 64, True, False, id="masked_store"),
+    ],
+)
+def test_pipeline_async_wave_guard_requires_full_static_copy(thread_limit, iteration_offset, copy_width, masked, promoted):
+    @T.prim_func
+    def main(A: T.Tensor((4, 64), "uint8"), O: T.Tensor((4, 64), "uint8")):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64,), "uint8")
+            for step in T.Pipelined(4, num_stages=2):
+                if T.get_thread_binding() < thread_limit + (step % 2) * iteration_offset:
+                    for i in T.Parallel(copy_width, prefer_async=True):
+                        if masked:
+                            T.buffer_store(tile, A[step, i], [i], predicate=i < 32)
+                        else:
+                            tile[i] = A[step, i]
+                T.copy(tile[:copy_width], O[step, :copy_width])
+
+    target = tvm.target.Target({"kind": "hcu", "mcpu": "gfx946"})
+    mod = tvm.IRModule({"main": main.with_attr("target", target)})
+    mod = tl.transform.MaterializeKernelLaunch(lower_grid_binding=True, lower_thread_binding=True, default_threads=128)(mod)
+    mod = tl.transform.Simplify()(mod)
+    planned = str(tl.transform.PipelinePlanning()(mod))
+    assert "software_pipeline_stage" in planned
+    if promoted:
+        assert 'software_pipeline_async_producers": [1, 0]' in planned
+    else:
+        assert "software_pipeline_async_producers" not in planned
 
 
 @requires_blockscaled

@@ -26,6 +26,7 @@
 #include "backend/common/target_utils.h"
 #include "common/bind_utils.h"
 #include "common/pipeline_utils.h"
+#include "hcu/target_utils.h"
 #include "tvm/ir/expr.h"
 
 namespace tvm {
@@ -474,6 +475,7 @@ struct PipelineStageInfo {
   bool has_async_copy_promotion_annotation = false;
   bool tma_copy = false; // true if this copy stage uses TMA (not cp.async)
   bool conditional_execution = false;
+  bool wave_guarded_full_copy = false;
   bool producer_for_copy = false;
   int last_use_stmt_index =
       -1; // Initialized to -1, indicating no consumers found yet
@@ -539,7 +541,7 @@ public:
   }
 
   bool IsAsyncProducerCandidate(const PipelineStageInfo &pinfo) const {
-    if (pinfo.conditional_execution) {
+    if (pinfo.conditional_execution && !pinfo.wave_guarded_full_copy) {
       return false;
     }
     if (pinfo.IsTmaCopy()) {
@@ -1115,7 +1117,64 @@ private:
   }
 
   PipelineStageInfo MakePipelineStageInfo(Stmt stmt, int idx) {
-    return MakeStageAnalyzer().MakePipelineStageInfo(std::move(stmt), idx);
+    auto info = MakeStageAnalyzer().MakePipelineStageInfo(stmt, idx);
+    if (info.conditional_execution && info.HasAsyncCopyPromotionAnnotation() &&
+        TargetHcuHasAsyncCopy(target_)) {
+      info.wave_guarded_full_copy = IsWaveGuardedFullParallelCopy(stmt);
+    }
+    return info;
+  }
+
+  bool IsWaveGuardedFullParallelCopy(const Stmt &stmt) const {
+    const auto *branch = stmt.as<IfThenElseNode>();
+    if (!branch || branch->else_case.defined() || !thread_x_.defined()) {
+      return false;
+    }
+    // The predicate gates only the copy. Keep the pipeline commit and wait at
+    // full CTA scope. A fixed, wave-aligned thread interval is independent of
+    // the pipeline induction variable and gives each phase the same domain.
+    const int64_t *boundary = nullptr;
+    if (const auto *prefix = branch->condition.as<LTNode>();
+        prefix && prefix->a.same_as(thread_x_)) {
+      boundary = as_const_int(prefix->b);
+    } else if (const auto *suffix = branch->condition.as<GENode>();
+               suffix && suffix->a.same_as(thread_x_)) {
+      boundary = as_const_int(suffix->b);
+    }
+    const int warp_size = TargetHcuGetWarpSize(target_);
+    if (!boundary || *boundary <= 0 || *boundary >= thread_x_extent_ ||
+        *boundary % warp_size != 0 || thread_x_extent_ % warp_size != 0) {
+      return false;
+    }
+
+    // Prove full LDS coverage from the logical copy before thread lowering.
+    // Accept a single rectangular, zero-based parallel loop nest and one
+    // destination element per iteration, with no additional predicates.
+    Stmt body = branch->then_case;
+    std::vector<const ForNode *> axes;
+    while (const auto *axis = body.as<ForNode>()) {
+      if (axis->kind != ForKind::kParallel || !is_zero(axis->min) ||
+          (axis->step.defined() && !is_one(axis->step.value()))) {
+        return false;
+      }
+      axes.push_back(axis);
+      body = axis->body;
+    }
+    const auto *store = body.as<BufferStoreNode>();
+    if (!store || store->predicate.defined() ||
+        !IsSharedBuffer(store->buffer) || axes.empty() ||
+        axes.size() != store->indices.size() ||
+        axes.size() != store->buffer->shape.size()) {
+      return false;
+    }
+    arith::Analyzer analyzer;
+    for (size_t i = 0; i < axes.size(); ++i) {
+      if (!axes[i]->loop_var.same_as(store->indices[i]) ||
+          !analyzer.CanProveEqual(axes[i]->extent, store->buffer->shape[i])) {
+        return false;
+      }
+    }
+    return true;
   }
 
   using ScheduledStmtAnalysis =
@@ -1410,8 +1469,27 @@ private:
     return block;
   }
 
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    const auto *axis = op->node.as<IterVarNode>();
+    if (op->attr_key != tirx::attr::thread_extent || !axis ||
+        axis->thread_tag != "threadIdx.x") {
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    auto previous_thread = thread_x_;
+    int64_t previous_extent = thread_x_extent_;
+    const int64_t *extent = as_const_int(op->value);
+    thread_x_ = axis->var;
+    thread_x_extent_ = extent ? *extent : 0;
+    Stmt result = StmtExprMutator::VisitStmt_(op);
+    thread_x_ = previous_thread;
+    thread_x_extent_ = previous_extent;
+    return result;
+  }
+
   Map<Var, Buffer> buffer_data_to_buffer_;
   Target target_;
+  Var thread_x_;
+  int64_t thread_x_extent_ = 0;
   bool use_async_copy_{};
 };
 

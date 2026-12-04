@@ -21,12 +21,23 @@ struct TlsTileConfig {
   hcu::LoadWarpRepeatPolicy repeat_policy;
 };
 
-// Prefer one native 32x32 issue. When the wave domain cannot use that atom
-// without repetition, the minimum 16x32 atom permits redundant wave loads.
+// Prefer a native M32 issue when every wave can load a distinct tile.
+// The M16 fallback may repeat loads to accommodate a larger wave domain.
 constexpr TlsTileConfig kTlsTileConfigsB16Trans[] = {
     {32, 32, hcu::LoadWarpRepeatPolicy::kDisallow},
     {16, 32, hcu::LoadWarpRepeatPolicy::kAllow},
 };
+constexpr TlsTileConfig kTlsTileConfigsB8Trans[] = {
+    {32, 64, hcu::LoadWarpRepeatPolicy::kDisallow},
+    {16, 64, hcu::LoadWarpRepeatPolicy::kAllow},
+};
+
+int TlsChannelsPerRequest(DataType dtype) {
+  const int element_bits = dtype.bits();
+  ICHECK(dtype.lanes() == 1 && (element_bits == 8 || element_bits == 16))
+      << "TLS requires scalar 8-bit or 16-bit elements, got " << dtype;
+  return 64 * 8 / element_bits;
+}
 
 } // namespace
 
@@ -37,7 +48,7 @@ void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
   const std::string arch = GetHcuArchString(target);
   ICHECK(arch == "gfx946" || arch == "gfx948")
       << "img2col_load currently requires gfx946/gfx948";
-  ICHECK(dtype.is_float16()) << "TLS atom selection currently supports float16";
+  const int channels = TlsChannelsPerRequest(dtype);
   ICHECK((requested_tile_mn == 0) == (requested_tile_k == 0))
       << "TLS descriptor requires both tile dimensions";
   const int warp_size = TargetHcuGetWarpSize(target);
@@ -57,15 +68,22 @@ void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
     tile_k = config.tile_k;
     return true;
   };
-  for (const auto &config : kTlsTileConfigsB16Trans) {
-    if (try_config(config))
+  if (channels == 64) {
+    for (const auto &config : kTlsTileConfigsB8Trans) {
+      if (try_config(config))
+        return;
+    }
+  } else {
+    for (const auto &config : kTlsTileConfigsB16Trans) {
+      if (try_config(config))
+        return;
+    }
+    // Preserve an explicitly pinned MLS-compatible 16x64 descriptor by
+    // issuing two native 16x32 requests.
+    if (requested_tile_mn == 16 && requested_tile_k == 64 &&
+        try_config({16, 64, hcu::LoadWarpRepeatPolicy::kDisallow}))
       return;
   }
-  // Preserve an explicitly pinned MLS-compatible 16x64 descriptor by issuing
-  // two native 16x32 requests. It is never an automatic TLS candidate.
-  if (requested_tile_mn == 16 && requested_tile_k == 64 &&
-      try_config({16, 64, hcu::LoadWarpRepeatPolicy::kDisallow}))
-    return;
   LOG(FATAL) << "No valid TLS tile config: block_mn=" << block_mn
              << " block_k=" << block_k << " num_warps=" << num_warps
              << " dtype=" << dtype << " target=" << arch
@@ -128,8 +146,10 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
       << "img2col_load currently requires gfx946/gfx948";
   ICHECK(!bypass_l1 || arch == "gfx948")
       << "TLS bypass_l1=True requires gfx948/B1; gfx946 does not support BPS";
-  ICHECK(src->dtype.is_float16() && dst->dtype == src->dtype)
-      << "img2col_load currently supports matching float16 source/destination";
+  ICHECK_EQ(dst->dtype, src->dtype)
+      << "TLS img2col requires matching source and destination dtypes";
+  const int channels = TlsChannelsPerRequest(src->dtype);
+  const int element_bits = src->dtype.bits();
   ICHECK_EQ(src->shape.size(), 4U)
       << "TLS source must be contiguous NHWC or (OC, KH, KW, IC)";
   PrimExpr dims[4];
@@ -218,15 +238,16 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
   }
   const int block_m = MlsBlockDims(dst, true).first;
   const int block_k = MlsBlockDims(dst, true).second;
-  ICHECK(block_m >= 16 && block_m % 16 == 0 && block_k >= 32 &&
-         block_k % 32 == 0)
-      << "TLS B16 destination must be a multiple of 16x32";
-  ICHECK(block_k % sample_num == 0 && (block_k / sample_num) % 32 == 0)
-      << "TLS B16: IC=" << dims[3] << ", sample_num=" << sample_num
-      << ", destination K=" << block_k
-      << ". Each sample needs a positive multiple of 32 K slots; declare "
-         "destination/fragment/GEMM K as 32*sample_num="
-      << 32 * sample_num
+  ICHECK(block_m >= 16 && block_m % 16 == 0 && block_k >= channels &&
+         block_k % channels == 0)
+      << "TLS B" << element_bits << " destination must be a multiple of 16x"
+      << channels;
+  ICHECK(block_k % sample_num == 0 && (block_k / sample_num) % channels == 0)
+      << "TLS B" << element_bits << ": IC=" << dims[3]
+      << ", sample_num=" << sample_num << ", destination K=" << block_k
+      << ". Each sample needs a positive multiple of " << channels
+      << " K slots; declare destination/fragment/GEMM K as " << channels
+      << "*sample_num=" << channels * sample_num
       << " or a larger multiple. Keep the real input IC and align weight K.";
   const int sample_k = block_k / sample_num;
   auto threads = as_const_int(T.thread_bounds->extent);
@@ -235,8 +256,9 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
   int requested_m = 0, requested_k = 0;
   if (lds_descriptor_.defined()) {
     const auto &desc = lds_descriptor_.value();
-    ICHECK(desc->trans && desc->alt == 1 && desc->physical_bits == 16)
-        << "TLS img2col requires a B16 trans=1 alt=1 LDS descriptor";
+    ICHECK(desc->trans && desc->alt == 1 && desc->physical_bits == element_bits)
+        << "TLS img2col requires a B" << element_bits
+        << " trans=1 alt=1 LDS descriptor";
     requested_m = desc->tile_mn;
     requested_k = desc->tile_k;
   }
@@ -248,8 +270,8 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
   // valid.
   PrimExpr pixel = on * output_h * output_w + oy * output_w + ox;
   int oob_fill = boundary != 0;
-  const bool channel_in_bounds =
-      analyzer->CanProve(coffset >= 0 && coffset * 32 + sample_k <= dims[3]);
+  const bool channel_in_bounds = analyzer->CanProve(
+      coffset >= 0 && coffset * channels + sample_k <= dims[3]);
   // Channel padding is part of the logical matrix even if spatial checks
   // were disabled by the caller. Never read the next sample's channel data.
   if (!channel_in_bounds)
@@ -290,7 +312,7 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
   PrimExpr dst_offset = Integer(0);
   if (dr > 2) {
     if (auto packed = TryGetMlsPackedLeadingElemOffset(
-            db, dst_ranges, tile_m, tile_k, true, T.target, 16)) {
+            db, dst_ranges, tile_m, tile_k, true, T.target, element_bits)) {
       dst_offset = packed.value();
     } else {
       Array<PrimExpr> indices;
@@ -302,17 +324,17 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
       dst_offset = db.OffsetOf(indices)[0];
     }
   }
-  auto size =
-      TryGetMlsDstActualSizeBytes(db, tile_m, tile_k, true, T.target, 16);
+  auto size = TryGetMlsDstActualSizeBytes(db, tile_m, tile_k, true, T.target,
+                                          element_bits);
   PrimExpr plane_elems = Integer(block_m * block_k);
   if (size) {
     PrimExpr leading_count = Integer(1);
     for (size_t i = 0; i + 2 < dr; ++i)
       leading_count = leading_count * dst->shape[i];
-    plane_elems = floordiv(size.value(), leading_count * 2);
+    plane_elems = floordiv(size.value(), leading_count * (element_bits / 8));
   }
   std::ostringstream sym;
-  sym << "tl::tls::img2col_load_b16<";
+  sym << "tl::tls::img2col_load_b" << element_bits << "<";
   for (int dim : template_dims)
     sym << dim << ", ";
   sym << "tl::sequence<" << block_m << ", " << block_k << ">, tl::sequence<"

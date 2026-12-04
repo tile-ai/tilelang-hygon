@@ -343,6 +343,9 @@ class GemmHCUMMAC(GemmBase):
         if not target_is_hcu(target):
             raise ValueError("GemmHCUMMAC requires an HCU target")
         meta = _resolve_hcu_mls_meta(self.gemm_node, self.A, self.B, int(thread_nums), target)
+        interleave = max(meta.a_ds_read_alt, meta.b_ds_read_alt)
+        if interleave != 1 and meta.trans_c and not target_has_mmac_lit_lts(target):
+            raise ValueError(f"Alt{interleave} GEMM with trans_c=1 requires a target with MMAC LTS")
         block_size = int(thread_nums)
         partition = _compute_hcu_warp_partition(self, block_size, target, meta)
         warp_m, warp_n, warp_k, _m_per_warp, min_n_per_warp = partition

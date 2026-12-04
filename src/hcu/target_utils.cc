@@ -36,6 +36,44 @@ std::string GetMcpu(Target target) {
   return Downcast<ffi::String>(target->attrs.at("mcpu"));
 }
 
+struct HcuDsReadInterleaves {
+  unsigned non_transposed;
+  unsigned transposed;
+};
+
+struct HcuMatrixCapabilities {
+  const char *mcpu;
+  HcuDsReadInterleaves b8;
+  HcuDsReadInterleaves b16;
+  // Non-transposed B8 Alt4 can read the default Alt1 MLS LDS packing.
+  bool b8_alt4_non_transposed_mls;
+  // The LLVM MMAC instruction family exposes both LIT and LTS controls.
+  bool mmac_lit_lts;
+};
+
+constexpr unsigned kAlt2 = 1U << 2;
+constexpr unsigned kAlt4 = 1U << 4;
+constexpr HcuDsReadInterleaves kBothAlt2{kAlt2, kAlt2};
+constexpr HcuDsReadInterleaves kBothAlt2Alt4{kAlt2 | kAlt4, kAlt2 | kAlt4};
+
+const HcuMatrixCapabilities *LookupHcuMatrixCapabilities(Target target) {
+  // The availability of a DS format is independent of the MMAC switches.
+  static constexpr HcuMatrixCapabilities caps[] = {
+      {"gfx938", {kAlt2 | kAlt4, kAlt2}, kBothAlt2, false, true},
+      {"gfx92a", kBothAlt2Alt4, kBothAlt2, true, false},
+      {"gfx946", kBothAlt2Alt4, kBothAlt2, true, true},
+      {"gfx948", kBothAlt2Alt4, kBothAlt2, true, true},
+  };
+  if (!TargetIsHCU(target) || !TargetHasMcpu(target))
+    return nullptr;
+  const std::string mcpu = GetMcpu(target);
+  for (const auto &entry : caps) {
+    if (mcpu == entry.mcpu)
+      return &entry;
+  }
+  return nullptr;
+}
+
 } // namespace
 
 bool TargetIsHCU(Target target) { return target->kind->name == "hcu"; }
@@ -66,11 +104,30 @@ bool TargetSupportsHcuABarrier(Target target) {
 }
 
 bool TargetHasMmacLitLts(Target target) {
-  if (!TargetIsHCU(target) || !TargetHasMcpu(target)) {
+  const auto *caps = LookupHcuMatrixCapabilities(target);
+  return caps && caps->mmac_lit_lts;
+}
+
+bool TargetSupportsHcuMlsDsReadInterleave(Target target, int element_bits,
+                                          bool trans, int interleave) {
+  if ((element_bits != 8 && element_bits != 16) ||
+      (interleave != 2 && interleave != 4))
     return false;
-  }
-  static const std::set<std::string> kSet = {"gfx938", "gfx946", "gfx948"};
-  return kSet.count(GetMcpu(target)) > 0;
+  const auto *caps = LookupHcuMatrixCapabilities(target);
+  if (!caps)
+    return false;
+  const auto &formats = element_bits == 8 ? caps->b8 : caps->b16;
+  return ((trans ? formats.transposed : formats.non_transposed) &
+          (1U << interleave)) != 0;
+}
+
+bool TargetSupportsHcuDsReadB8Alt4(Target target, bool trans) {
+  return TargetSupportsHcuMlsDsReadInterleave(target, 8, trans, 4);
+}
+
+bool TargetSupportsHcuNonTransposedMlsB8Alt4(Target target) {
+  const auto *caps = LookupHcuMatrixCapabilities(target);
+  return caps && caps->b8_alt4_non_transposed_mls;
 }
 
 std::string GetHcuArchString(Target target) {
@@ -223,6 +280,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](Target target) { return TargetSupportsHcuABarrier(target); })
       .def("tl.TargetHasMmacLitLts",
            [](Target target) { return TargetHasMmacLitLts(target); })
+      .def("tl.TargetSupportsHcuMlsDsReadInterleave",
+           TargetSupportsHcuMlsDsReadInterleave)
+      .def("tl.TargetSupportsHcuDsReadB8Alt4", TargetSupportsHcuDsReadB8Alt4)
       .def("tl.GetHcuArchString",
            [](Target target) { return GetHcuArchString(target); })
       .def("tl.TargetHcuHasAsyncCopy",

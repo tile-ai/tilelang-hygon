@@ -235,6 +235,10 @@ HcuMnPerWarp ComputeWarpPartitionHCU(const GemmWarpPolicyNode &policy, int M,
   HcuMnPerWarp floors = ResolveHcuMnPerWarp(
       element_bits, A_from_mls, B_from_mls, A_mls_trans, B_mls_trans,
       extra_min_m_per_warp, extra_min_n_per_warp);
+  if (b_descriptor.defined() && b_descriptor.value()->alt > 1) {
+    floors.n_per_warp =
+        std::max(floors.n_per_warp, 16 * b_descriptor.value()->alt);
+  }
   int a_consumer_atom_mn =
       ResolveMlsConsumerMnAtom(A_from_mls, A_mls_trans, M, K, block_size,
                                target, element_bits, a_descriptor);

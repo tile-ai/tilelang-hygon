@@ -148,6 +148,32 @@ def test_static_kernel_cache_includes_shape_and_device(fake_compiler):
     assert api.get_conv_wasp_kernel(1, 96, 128, 4608, 1536, kernel_H=1, k_stagger_groups=16, device=1) is not first
 
 
+def test_int8_api_cache_keys_and_default_grid(fake_compiler, monkeypatch):
+    from perf.convolution import conv_int8_api
+
+    calls = []
+
+    def compile_kernel(*shape, **options):
+        calls.append((shape, options))
+        return object()
+
+    conv_int8_api._cached_kernel.cache_clear()
+    monkeypatch.setattr(conv_int8_api, "conv_int8_bias_relu", compile_kernel)
+    get_kernel = conv_int8_api.get_conv_int8_kernel
+    shape = (512, 14, 14, 256, 256)
+    try:
+        kernel = get_kernel(*shape)
+        assert get_kernel(*shape, padding=1, device="cuda:0", num_persistent_blocks=48) is kernel
+        assert len(calls) == 1
+        assert calls[0][0] == shape
+        assert calls[0][1]["num_persistent_blocks"] == 48
+        assert get_kernel(*shape, device=1) is not kernel
+        assert get_kernel(*shape, block_N=128) is not kernel
+        assert get_kernel(128, *shape[1:]) is not kernel
+    finally:
+        conv_int8_api._cached_kernel.cache_clear()
+
+
 def test_dynamic_kernel_reuses_alignment_class(fake_compiler):
     first = api.get_conv_wasp_kernel(1, 8, 32, 128, 128, block_M=128, dynamic_nhw=True)
     assert api.get_conv_wasp_kernel(2, 8, 32, 128, 128, block_M=128, dynamic_nhw=True) is first

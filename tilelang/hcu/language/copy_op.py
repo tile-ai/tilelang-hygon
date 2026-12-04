@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from tvm import tirx
+from tvm import DataType, tirx
 
 from tilelang._typing import BufferLikeType
 from tilelang.language.copy_op import copy as _common_copy
@@ -159,24 +159,31 @@ def matrix_load(
     )
 
 
-def _validate_img2col_dst_k(ic, dst_k, sample_num=1):
-    """Validate the declared padded K without resizing any user buffer."""
+def _validate_tls_dst(op, src_buffer, extent, sample_num):
+    """Validate the destination tile and each sample's padded K span."""
+    dtype = DataType(src_buffer.dtype)
+    if dtype.lanes != 1 or dtype.bits not in (8, 16):
+        raise ValueError(f"{op} requires scalar 8-bit or 16-bit elements, got {dtype}")
+    channels = 64 * 8 // dtype.bits
     if isinstance(sample_num, bool) or not isinstance(sample_num, (int, tirx.IntImm)):
         raise ValueError("img2col_load sample_num must be a positive compile-time integer")
     sample_num = int(sample_num)
     if sample_num <= 0:
         raise ValueError("img2col_load sample_num must be a positive compile-time integer")
+    dst_k = extent[-1]
+    if extent[-2] < 16:
+        raise ValueError(f"{op} destination must be at least 16x{channels}")
     if not isinstance(dst_k, (int, tirx.IntImm)):
         return  # Static shapes are also checked by the TIR lowering.
     total_k = int(dst_k)
     if total_k > 0 and total_k % sample_num == 0:
         per_sample_k = total_k // sample_num
-        if per_sample_k >= 32 and per_sample_k % 32 == 0:
+        if per_sample_k >= channels and per_sample_k % channels == 0:
             return
     raise ValueError(
-        f"img2col_load B16: IC={ic}, sample_num={sample_num}, destination K={total_k}. "
-        "Each sample requires a positive multiple of 32 K slots, including channel padding. "
-        f"Use destination K=32*sample_num={32 * sample_num} or a larger multiple, "
+        f"{op} B{dtype.bits}: IC={src_buffer.shape[-1]}, sample_num={sample_num}, destination K={total_k}. "
+        f"Each sample requires a positive multiple of {channels} K slots, including channel padding. "
+        f"Use destination K={channels}*sample_num={channels * sample_num} or a larger multiple, "
         "with matching fragment and GEMM K. Keep the input's real IC; "
         "pad weight channels within each sample to the same K span."
     )
@@ -205,17 +212,19 @@ def img2col_load(
     bypass_l1: bool = False,
     annotations: dict | None = None,
 ):
-    """Load an NHWC B16 convolution tile through HCU TLS img2col.
+    """Load an NHWC convolution tile of scalar 8-bit or 16-bit elements through HCU TLS.
 
     The contiguous NHWC source supplies ``N,H,W,C``. ``output_coord`` is
     ``(ox, oy, on)`` and may contain block indices. ``coffset`` selects a
-    32-channel group and may contain a loop index. ``sample_idx`` selects a
+    group of 32 B16 or 64 B8 channels and may contain a loop index.
+    ``sample_idx`` selects a
     row-major filter tap; ``sample_num`` consecutive taps share the destination
-    K evenly. Each sample's K span must be a positive multiple of 32, with
-    channel padding included. K is sample-major, channel-minor. The input
+    K evenly. Each sample's K span must be a positive multiple of its channel
+    group size, with channel padding included. K is sample-major, channel-minor. The input
     retains its real C; shared/fragment/GEMM must declare the padded total K.
-    The complete destination is covered by native single-sample 16/32-pixel
-    by 32-channel requests. A uniform dynamic tap selects an immediate case.
+    The complete destination is covered by single-sample requests of 16 or 32
+    pixels by 32 channels for B16 or 64 channels for B8.
+    A uniform dynamic tap selects an immediate case.
     Square filters of size 1, 3, 5 or 7 are supported.
     N/H/W may be dynamic; each runtime extent must be in [1, 65535] and
     produce a nonempty output. IC remains static. Dynamic dimensions are
@@ -266,9 +275,7 @@ def img2col_load(
     extent = _extent(dst)
     if extent is None or len(extent) < 2:
         raise ValueError("img2col_load destination must have a 2D matrix tile")
-    _validate_img2col_dst_k(src_buffer.shape[-1], extent[-1], sample_num)
-    if extent[-2] < 16:
-        raise ValueError("img2col_load destination must be at least 16x32")
+    _validate_tls_dst("img2col_load", src_buffer, extent, sample_num)
     if stride not in (1, 2):
         raise ValueError("TLS stride must be 1 or 2")
     if dilation not in (1, 2, 3):
@@ -313,12 +320,13 @@ def filter_load(
     bypass_l1: bool = False,
     annotations: dict | None = None,
 ):
-    """Load contiguous ``(OC, KH, KW, IC)`` B16 weights using HCU TLS.
+    """Load contiguous ``(OC, KH, KW, IC)`` weights of scalar 8-bit or 16-bit elements using HCU TLS.
 
     ``dst`` is ``(blockN, blockK * sample_num)``, where blockK is the padded
-    channel span per sample, a positive multiple of 32. Its K order matches
+    channel span per sample, a positive multiple of 32 for B16 or 64
+    for B8. Its K order matches
     ``img2col_load``: sample-major, channel-minor. ``output_channel`` selects
-    the first OC; ``coffset`` selects the first 32-channel group within every
+    the first OC; ``coffset`` selects the first channel group within every
     sample. KH/KW are inferred and must be equal and in {1, 3, 5, 7}.
 
     ``output_channel``, ``coffset`` and ``sample_idx`` must be uniform within
@@ -336,8 +344,8 @@ def filter_load(
     ``gemm(a, dst, accum, transpose_B=True)``, or read it through
     ``ds_read_format`` into a fragment first. Both paths use the producer's
     selected LDS descriptor. No global weight repacking is
-    needed, including IC16: the destination has 32 slots per sample and TLS
-    zero-fills the channel tail. Synchronization is supplied by the caller.
+    needed for channel tails: TLS zero-fills the padded slots. Synchronization
+    follows the same async group policy as ``img2col_load``.
     """
     if check_bounds is not None and not isinstance(check_bounds, bool):
         raise TypeError("check_bounds must be None or bool")
@@ -351,9 +359,7 @@ def filter_load(
     extent = _extent(dst)
     if extent is None or len(extent) < 2:
         raise ValueError("filter_load destination must have a 2D (blockN, K) matrix tile")
-    _validate_img2col_dst_k(src_buffer.shape[-1], extent[-1], sample_num)
-    if extent[-2] < 16:
-        raise ValueError("filter_load destination must be at least 16x32")
+    _validate_tls_dst("filter_load", src_buffer, extent, sample_num)
     kh, kw = src_buffer.shape[1:3]
     if not isinstance(kh, (int, tirx.IntImm)) or not isinstance(kw, (int, tirx.IntImm)):
         raise ValueError("filter_load requires static KH and KW")
@@ -384,7 +390,11 @@ def filter_load(
 
 
 def matrix_store(src, dst, boundary: tuple[bool | None, bool | None] | None = None):
-    """Store an HCU MMAC fragment to global memory through matrix-store lowering."""
+    """Store a matrix-store-layout fragment to global memory on gfx946/gfx948.
+
+    The fragment and destination must share a dtype. INT8 and UINT8 use
+    32-row by 64-column B8 atoms with four adjacent columns per lane.
+    """
 
     src_buffer, dst_buffer = _buffer(src), _buffer(dst)
     if src_buffer is None or not is_fragment(src_buffer):

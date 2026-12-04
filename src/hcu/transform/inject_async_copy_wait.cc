@@ -9,6 +9,7 @@
 #include "hcu/op/mls.h"
 #include "hcu/target_utils.h"
 #include "hcu/utils/async_copy_utils.h"
+#include "op/builtin.h"
 #include "op/copy.h"
 #include "op/utils.h"
 #include "transform/common/attr.h"
@@ -44,6 +45,8 @@ bool BoolAnnotation(const Map<String, ObjectRef> &annotations,
 // consumption. Ordinary scalar accesses conservatively cover the full buffer.
 class SharedAccessCollector : public StmtExprVisitor {
 public:
+  explicit SharedAccessCollector(const Regions &pending) : pending_(pending) {}
+
   Regions accesses;
   Regions async_writes;
 
@@ -57,6 +60,19 @@ private:
   void VisitExpr_(const CallNode *op) final {
     auto tile = ParseOperator(GetRef<Call>(op));
     if (!tile.defined()) {
+      if (op->op.same_as(builtin::tvm_access_ptr())) {
+        const auto *mask = as_const_int(op->args[4]);
+        if (!mask || (*mask & 3) != 0) {
+          // Buffer.access_ptr carries a data variable and a linear extent.
+          // Match the allocation and conservatively cover the whole buffer.
+          for (const auto &region : pending_) {
+            if (region->buffer->data.same_as(op->args[1])) {
+              accesses.push_back(BufferRegion::FullRegion(region->buffer));
+              break;
+            }
+          }
+        }
+      }
       StmtExprVisitor::VisitExpr_(op);
       return;
     }
@@ -94,14 +110,53 @@ private:
     Add(BufferRegion::FullRegion(op->buffer), &accesses);
     StmtExprVisitor::VisitStmt_(op);
   }
+
+  const Regions &pending_;
 };
 
 Stmt WaitAll() {
   return Evaluate(Call(DataType::Handle(), builtin::ptx_wait_group(), {0}));
 }
 
+Optional<Buffer> GetStandaloneParallelCopyDestination(const ForNode *loop) {
+  auto hint = loop->annotations.Get(attr::kLoopPreferAsync);
+  auto prefer_async = hint ? hint.value().try_cast<Bool>() : std::nullopt;
+  if (!prefer_async || !prefer_async.value()->value ||
+      loop->annotations.Get(attr::kParallelAsyncWithoutAsyncCommitWait)) {
+    return {};
+  }
+
+  // Take ownership only of a pure copy loop. A mixed loop may need waits
+  // between statements in its body, which its own lowering can plan.
+  Stmt body = loop->body;
+  while (const auto *axis = body.as<ForNode>()) {
+    if (axis->kind != ForKind::kParallel) {
+      return {};
+    }
+    body = axis->body;
+  }
+  const auto *store = body.as<BufferStoreNode>();
+  const auto *load = store ? store->value.as<BufferLoadNode>() : nullptr;
+  if (!load || store->predicate.defined() || load->predicate.defined() ||
+      !IsGlobalBuffer(load->buffer) || !IsSharedBuffer(store->buffer)) {
+    return {};
+  }
+  bool pure = true;
+  PostOrderVisit(body, [&](const ObjectRef &node) {
+    if (const auto *read = node.as<BufferLoadNode>()) {
+      pure &= IsGlobalBuffer(read->buffer);
+    } else if (node.as<CallNode>()) {
+      pure = false;
+    }
+  });
+  return pure ? Optional<Buffer>(store->buffer) : Optional<Buffer>();
+}
+
 class AsyncCopyWaitInjector : public StmtExprMutator {
 public:
+  explicit AsyncCopyWaitInjector(bool manage_parallel)
+      : manage_parallel_(manage_parallel) {}
+
   Stmt Transform(const Stmt &body) { return VisitStmt(body); }
 
 private:
@@ -142,7 +197,7 @@ private:
   }
 
   Stmt RewriteAccess(const Stmt &stmt) {
-    SharedAccessCollector collector;
+    SharedAccessCollector collector(pending_);
     collector(stmt);
     Stmt result = WaitBefore(stmt, collector.accesses);
     pending_.insert(pending_.end(), collector.async_writes.begin(),
@@ -169,10 +224,25 @@ private:
     return RewriteAccess(GetRef<Stmt>(op));
   }
 
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+    for (const auto &buffer : op->alloc_buffers) {
+      if (Overlaps({BufferRegion::FullRegion(buffer)})) {
+        // An outstanding write must finish before its LDS allocation can be
+        // reused by a different logical buffer.
+        pending_.clear();
+        auto *node = block.CopyOnWrite();
+        node->body = SeqStmt({node->body, WaitAll()});
+        break;
+      }
+    }
+    return block;
+  }
+
   Stmt VisitStmt_(const IfThenElseNode *op) final {
     // Wait outside the branch when it consumes an incoming transfer. This
     // also gives ThreadSync a common point for the subsequent shared barrier.
-    SharedAccessCollector collector;
+    SharedAccessCollector collector(pending_);
     collector(GetRef<Stmt>(op));
     bool wait = Overlaps(collector.accesses);
     if (wait) {
@@ -211,9 +281,23 @@ private:
       if (pending_.empty()) {
         return GetRef<Stmt>(op);
       }
-      SharedAccessCollector collector;
+      SharedAccessCollector collector(pending_);
       collector(GetRef<Stmt>(op));
       return WaitBefore(GetRef<Stmt>(op), collector.accesses);
+    }
+    if (manage_parallel_ && op->kind == ForKind::kParallel) {
+      if (auto dst = GetStandaloneParallelCopyDestination(op)) {
+        For copy = GetRef<For>(op);
+        copy.CopyOnWrite()->annotations.Set(
+            attr::kParallelAsyncWithoutAsyncCommitWait, Bool(true));
+        auto commit =
+            Evaluate(Call(DataType::Handle(), builtin::ptx_commit_group(), {}));
+        SharedAccessCollector collector(pending_);
+        collector(GetRef<Stmt>(op));
+        Stmt result = WaitBefore(SeqStmt({copy, commit}), collector.accesses);
+        pending_.push_back(BufferRegion::FullRegion(dst.value()));
+        return result;
+      }
     }
     if (op->kind == ForKind::kParallel || op->kind == ForKind::kVectorized) {
       // A consumer's wait/barrier belongs outside its per-element loop.
@@ -222,7 +306,7 @@ private:
     if (op->kind == ForKind::kThreadBinding) {
       return StmtExprMutator::VisitStmt_(op);
     }
-    SharedAccessCollector collector;
+    SharedAccessCollector collector(pending_);
     collector(GetRef<Stmt>(op));
     bool wait = Overlaps(collector.accesses);
     if (wait) {
@@ -243,7 +327,7 @@ private:
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
-    SharedAccessCollector collector;
+    SharedAccessCollector collector(pending_);
     collector(GetRef<Stmt>(op));
     bool wait = Overlaps(collector.accesses);
     if (wait) {
@@ -262,6 +346,7 @@ private:
 
   Regions pending_;
   arith::Analyzer analyzer_;
+  bool manage_parallel_;
 };
 
 } // namespace
@@ -276,7 +361,8 @@ tvm::transform::Pass InjectAsyncCopyWait() {
     if (!target.defined() || !TargetIsHCU(target.value())) {
       return f;
     }
-    Stmt body = AsyncCopyWaitInjector().Transform(f->body);
+    Stmt body = AsyncCopyWaitInjector(TargetHcuHasAsyncCopy(target.value()))
+                    .Transform(f->body);
     f.CopyOnWrite()->body = body;
     return f;
   };

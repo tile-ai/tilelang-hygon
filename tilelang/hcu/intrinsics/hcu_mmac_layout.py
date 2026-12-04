@@ -466,7 +466,20 @@ def make_gemm_fragment_hcu(
     if a_interleave != 1:
         raise ValueError(f"unsupported A interleave={a_interleave}")
 
-    if b_interleave == 2:
+    if b_interleave == 4:
+        if lit or element_bits != 32 or warp_n % 64:
+            raise ValueError("B Alt4 C layout requires a 32-bit accumulator, LIT=0 and 64-aligned warp N")
+
+        c_layout = shared_16x16_to_local_64x4_layout_C_hcu_lts if lts else shared_16x16_to_local_64x4_layout_C_hcu
+
+        def alt4(i, j):
+            # The four MMAC atoms consume OC j % 4, each with column j // 4.
+            lane, slot = c_layout(i, j // 4)
+            return lane, 4 * (j % 4) + slot
+
+        base = _fragment_from_layout_fn(alt4, 16, 64).repeat([1, 1], repeat_on_thread=False)
+        warp_n_atoms = warp_n // 64
+    elif b_interleave == 2:
         if lit and lts:
             raise ValueError("B Alt2 C layout with MMAC LIT=1 requires LTS=0")
         if warp_n % 32 != 0:
@@ -576,8 +589,21 @@ def make_gemm_fragment_b_hcu(
     if warp_k % mk != 0:
         raise ValueError(f"warp_k={warp_k} must be divisible by mmac_micro_k={mk}")
 
-    # gemm ``TransposeB``: spatial-leading micro-tile when ``transposed=True`` (``gemm_layouts.cc``).
-    if interleave == 2:
+    # GEMM TransposeB uses a spatial-leading micro-tile.
+    if interleave == 4:
+        if element_bits != 8 or k_pack != 1 or mk != 32 or warp_n % 64:
+            raise ValueError("B Alt4 requires B8, k_pack=1 and 64-aligned warp N")
+        spatial_atom = 64
+
+        def alt4(n, k):
+            return 16 * (k // 8) + n // 4, 8 * (n % 4) + k % 8
+
+        base = (
+            _fragment_from_layout_fn(alt4, spatial_atom, mk)
+            if transposed
+            else _fragment_from_layout_fn(lambda k, n: alt4(n, k), mk, spatial_atom)
+        ).repeat([1, 1], repeat_on_thread=False)
+    elif interleave == 2:
         expected_mk = 32 if element_bits == 8 else 16
         if element_bits not in (8, 16) or k_pack != 1 or mk != expected_mk:
             raise ValueError("B Alt2 layout requires b8/b16 with k_pack=1")
