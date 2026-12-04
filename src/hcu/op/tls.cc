@@ -34,8 +34,11 @@ constexpr TlsTileConfig kTlsTileConfigsB8Trans[] = {
 
 int TlsChannelsPerRequest(DataType dtype) {
   const int element_bits = dtype.bits();
-  ICHECK(dtype.lanes() == 1 && (element_bits == 8 || element_bits == 16))
-      << "TLS requires scalar 8-bit or 16-bit elements, got " << dtype;
+  ICHECK(dtype.lanes() == 1 &&
+         (dtype.is_float4_e2m1fn() || element_bits == 8 || element_bits == 16))
+      << "TLS requires scalar 8-bit, 16-bit, or packed float4_e2m1fn elements, "
+         "got "
+      << dtype;
   return 64 * 8 / element_bits;
 }
 
@@ -49,8 +52,15 @@ void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
   ICHECK(arch == "gfx946" || arch == "gfx948")
       << "img2col_load currently requires gfx946/gfx948";
   const int channels = TlsChannelsPerRequest(dtype);
+  const bool is_packed_b4 = dtype.is_float4_e2m1fn();
+  const int k_pack = is_packed_b4 ? 4 : 1;
   ICHECK((requested_tile_mn == 0) == (requested_tile_k == 0))
       << "TLS descriptor requires both tile dimensions";
+  ICHECK(block_k % k_pack == 0 && requested_tile_k % k_pack == 0)
+      << "Packed 4-bit TLS-via-B16 requires K divisible by 4, got block_k="
+      << block_k << " requested_tile_k=" << requested_tile_k;
+  const int block_k_emit = block_k / k_pack;
+  const int requested_tile_k_emit = requested_tile_k / k_pack;
   const int warp_size = TargetHcuGetWarpSize(target);
   ICHECK(block_size > 0 && block_size % warp_size == 0)
       << "TLS producer thread extent must be a positive multiple of "
@@ -58,14 +68,14 @@ void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
   const int num_warps = block_size / warp_size;
   auto try_config = [&](const TlsTileConfig &config) {
     if (requested_tile_mn != 0 && (config.tile_mn != requested_tile_mn ||
-                                   config.tile_k != requested_tile_k))
+                                   config.tile_k != requested_tile_k_emit))
       return false;
     if (!hcu::TryComputeLoadWarpPartition(
-            true, block_mn, block_k, num_warps, config.tile_mn, config.tile_k,
-            config.repeat_policy, warp_mn, warp_k))
+            true, block_mn, block_k_emit, num_warps, config.tile_mn,
+            config.tile_k, config.repeat_policy, warp_mn, warp_k))
       return false;
     tile_mn = config.tile_mn;
-    tile_k = config.tile_k;
+    tile_k = config.tile_k * k_pack;
     return true;
   };
   if (channels == 64) {
@@ -78,9 +88,9 @@ void ComputeTlsWarpPartition(int block_mn, int block_k, int block_size,
       if (try_config(config))
         return;
     }
-    // Preserve an explicitly pinned MLS-compatible 16x64 descriptor by
+    // Preserve an explicitly pinned MLS-compatible 16x64 B16 descriptor by
     // issuing two native 16x32 requests.
-    if (requested_tile_mn == 16 && requested_tile_k == 64 &&
+    if (!is_packed_b4 && requested_tile_mn == 16 && requested_tile_k == 64 &&
         try_config({16, 64, hcu::LoadWarpRepeatPolicy::kDisallow}))
       return;
   }
@@ -150,6 +160,9 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
       << "TLS img2col requires matching source and destination dtypes";
   const int channels = TlsChannelsPerRequest(src->dtype);
   const int element_bits = src->dtype.bits();
+  const bool is_packed_b4 = src->dtype.is_float4_e2m1fn();
+  const int k_pack = is_packed_b4 ? 4 : 1;
+  const int emit_bits = is_packed_b4 ? 16 : element_bits;
   ICHECK_EQ(src->shape.size(), 4U)
       << "TLS source must be contiguous NHWC or (OC, KH, KW, IC)";
   PrimExpr dims[4];
@@ -158,9 +171,17 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
   for (size_t i = 0; i < 4; ++i) {
     dims[i] = analyzer->Simplify(src->shape[i]);
     if (const auto *dim = as_const_int(dims[i])) {
-      ICHECK(*dim > 0 && *dim <= 65535)
-          << "TLS source dimensions must be positive and fit 16 bits";
-      template_dims[i] = *dim;
+      if (i == 3 && is_packed_b4) {
+        ICHECK(*dim > 0 && *dim % 4 == 0 && (*dim / 4) <= 65535)
+            << "Packed 4-bit TLS-via-B16 requires IC divisible by 4 and "
+               "IC/4 <= 65535, got IC="
+            << *dim;
+        template_dims[i] = static_cast<int>(*dim / 4);
+      } else {
+        ICHECK(*dim > 0 && *dim <= 65535)
+            << "TLS source dimensions must be positive and fit 16 bits";
+        template_dims[i] = static_cast<int>(*dim);
+      }
     } else {
       ICHECK(!is_filter && i < 3)
           << "TLS IC and filter dimensions must be static; input N/H/W may "
@@ -331,14 +352,15 @@ Stmt TlsImg2ColLoadNode::Lower(const LowerArgs &T,
     PrimExpr leading_count = Integer(1);
     for (size_t i = 0; i + 2 < dr; ++i)
       leading_count = leading_count * dst->shape[i];
-    plane_elems = floordiv(size.value(), leading_count * (element_bits / 8));
+    plane_elems = floordiv(size.value() * 8, leading_count * element_bits);
   }
   std::ostringstream sym;
-  sym << "tl::tls::img2col_load_b" << element_bits << "<";
+  sym << "tl::tls::img2col_load_b" << emit_bits << "<";
   for (int dim : template_dims)
     sym << dim << ", ";
-  sym << "tl::sequence<" << block_m << ", " << block_k << ">, tl::sequence<"
-      << tile_m << ", " << tile_k << ">, " << warp_m << ", " << warp_k
+  sym << "tl::sequence<" << block_m << ", " << (block_k / k_pack)
+      << ">, tl::sequence<" << tile_m << ", " << (tile_k / k_pack) << ">, "
+      << warp_m << ", " << warp_k
       << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
       << filter_size << ", " << padding << ", " << stride << ", " << dilation
       << ", " << oob_fill << ", " << sample_num << ", " << is_filter << ", "

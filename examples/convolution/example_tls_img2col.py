@@ -2,8 +2,7 @@
 
 ``convolution`` retains the single-sample matrix_load weight baseline.
 ``convolution_filter`` groups samples and loads native OC/KH/KW/IC weights
-through TLS. Stages 1/2 use automatic pipeline commit/wait and LDS barriers;
-stage 0 uses explicit commit/wait with automatic LDS barriers.
+through TLS. TLS lowering owns the commit/wait groups, including at stage 0.
 Hardware samp_num is always zero.
 """
 
@@ -60,7 +59,7 @@ def convolution(data, weight, filter_size=3, padding=1, block_m=32, block_k=32, 
 
 @tilelang.jit
 def convolution_filter(
-    data, weight, filter_size=3, padding=1, block_m=32, block_k=32, sample_num=2, threads=64, num_stages=0, stride=1, dilation=1
+    data, weight, filter_size=3, padding=1, block_m=32, block_k=32, sample_num=2, threads=64, num_stages=0, stride=1, dilation=1, packed_fp4=False
 ):
     N, H, W, C, F = T.const("N, H, W, C, F")
     OH = (H + 2 * padding - dilation * (filter_size - 1) - 1) // stride + 1
@@ -68,15 +67,17 @@ def convolution_filter(
     total_k = block_k * sample_num
     tail = filter_size * filter_size % sample_num
     channel_tiles = T.ceildiv(C, block_k)
-    data: T.Tensor((N, H, W, C), T.float16)
-    weight: T.Tensor((F, filter_size, filter_size, C), T.float16)
+    operand_dtype = T.float4_e2m1fn if packed_fp4 else T.float16
+    channels_per_request = 128 if packed_fp4 else 32
+    data: T.Tensor((N, H, W, C), operand_dtype)
+    weight: T.Tensor((F, filter_size, filter_size, C), operand_dtype)
     output = T.empty((N * OH * OW, F), T.float32)
 
     with T.Kernel(T.ceildiv(F, 32), T.ceildiv(N * OH * OW, block_m), threads=threads) as (bx, by):
-        data_lds = T.alloc_shared((block_m, total_k), T.float16)
-        weight_lds = T.alloc_shared((32, total_k), T.float16)
-        data_fragment = T.alloc_fragment((block_m, total_k), T.float16)
-        weight_fragment = T.alloc_fragment((32, total_k), T.float16)
+        data_lds = T.alloc_shared((block_m, total_k), operand_dtype)
+        weight_lds = T.alloc_shared((32, total_k), operand_dtype)
+        data_fragment = T.alloc_fragment((block_m, total_k), operand_dtype)
+        weight_fragment = T.alloc_fragment((32, total_k), operand_dtype)
         accum = T.alloc_fragment((block_m, 32), T.float32)
         T.clear(accum)
         # A single reduction loop exposes both sample and channel iterations
@@ -88,7 +89,7 @@ def convolution_filter(
                 data,
                 data_lds,
                 output_coord=(by * block_m % OW, by * block_m // OW % OH, by * block_m // (OH * OW)),
-                coffset=channel * (block_k // 32),
+                coffset=channel * (block_k // channels_per_request),
                 filter_size=filter_size,
                 padding=padding,
                 stride=stride,
@@ -100,31 +101,26 @@ def convolution_filter(
                 weight,
                 weight_lds,
                 output_channel=bx * 32,
-                coffset=channel * (block_k // 32),
+                coffset=channel * (block_k // channels_per_request),
                 sample_idx=group * sample_num,
                 sample_num=sample_num,
             )
-            if num_stages == 0:
-                # Stage 0 has no pipeline groups. Commit both TLS loads
-                # explicitly before waiting; ThreadSync supplies barriers.
-                T.ptx_commit_group()
-                T.ptx_wait_group(0)
             T.ds_read_format(data_lds, data_fragment)
             T.ds_read_format(weight_lds, weight_fragment)
             T.gemm(data_fragment, weight_fragment, accum, transpose_B=True)
         # A smaller final sample window has a different real K shape. Never
         # issue an invalid sample, even when channel zero fill is enabled.
         if tail:
-            tail_data_lds = T.alloc_shared((block_m, block_k * tail), T.float16)
-            tail_weight_lds = T.alloc_shared((32, block_k * tail), T.float16)
-            tail_data_fragment = T.alloc_fragment((block_m, block_k * tail), T.float16)
-            tail_weight_fragment = T.alloc_fragment((32, block_k * tail), T.float16)
+            tail_data_lds = T.alloc_shared((block_m, block_k * tail), operand_dtype)
+            tail_weight_lds = T.alloc_shared((32, block_k * tail), operand_dtype)
+            tail_data_fragment = T.alloc_fragment((block_m, block_k * tail), operand_dtype)
+            tail_weight_fragment = T.alloc_fragment((32, block_k * tail), operand_dtype)
             for channel in T.Pipelined(channel_tiles, num_stages=num_stages):
                 T.img2col_load(
                     data,
                     tail_data_lds,
                     output_coord=(by * block_m % OW, by * block_m // OW % OH, by * block_m // (OH * OW)),
-                    coffset=channel * (block_k // 32),
+                    coffset=channel * (block_k // channels_per_request),
                     filter_size=filter_size,
                     padding=padding,
                     stride=stride,
@@ -136,13 +132,10 @@ def convolution_filter(
                     weight,
                     tail_weight_lds,
                     output_channel=bx * 32,
-                    coffset=channel * (block_k // 32),
+                    coffset=channel * (block_k // channels_per_request),
                     sample_idx=filter_size * filter_size - tail,
                     sample_num=tail,
                 )
-                if num_stages == 0:
-                    T.ptx_commit_group()
-                    T.ptx_wait_group(0)
                 T.ds_read_format(tail_data_lds, tail_data_fragment)
                 T.ds_read_format(tail_weight_lds, tail_weight_fragment)
                 T.gemm(tail_data_fragment, tail_weight_fragment, accum, transpose_B=True)

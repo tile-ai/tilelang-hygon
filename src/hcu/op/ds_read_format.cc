@@ -69,9 +69,15 @@ static const MlsReadMap kMlsToReadTileB32 = {
 };
 
 void GetReadTileFromMlsTile(bool trans, int mls_tile_mn, int mls_tile_k,
-                            int alt, int element_bits, int &read_tile_mn,
-                            int &read_tile_k) {
-  MlsReadKey key(mls_tile_mn, mls_tile_k, trans, alt);
+                            int alt, int element_bits, bool packed_b4_as_b16,
+                            int &read_tile_mn, int &read_tile_k) {
+  int channels_per_element = 1;
+  if (packed_b4_as_b16) {
+    ICHECK(trans && alt == 1 && element_bits == 4 && mls_tile_k % 4 == 0);
+    channels_per_element = 4;
+    element_bits = 16;
+  }
+  MlsReadKey key(mls_tile_mn, mls_tile_k / channels_per_element, trans, alt);
   const MlsReadMap *m = element_bits == 16   ? &kMlsToReadTileB16
                         : element_bits == 8  ? &kMlsToReadTileB8
                         : element_bits == 4  ? &kMlsToReadTileB4
@@ -83,7 +89,7 @@ void GetReadTileFromMlsTile(bool trans, int mls_tile_mn, int mls_tile_k,
   auto it = m->find(key);
   if (it != m->end()) {
     read_tile_mn = it->second.first;
-    read_tile_k = it->second.second;
+    read_tile_k = it->second.second * channels_per_element;
   } else {
     LOG(FATAL) << "GetReadTileFromMlsTile: no entry for (mls_mn=" << mls_tile_mn
                << ", mls_k=" << mls_tile_k << ", trans=" << trans
@@ -308,6 +314,11 @@ DsReadFormat::DsReadFormat(Array<PrimExpr> args,
     ICHECK(imm) << attr::kHcuLayoutDsRead << " must be IntImm";
     node->hcu_layout_ds_read_ = imm->value != 0;
   }
+  if (auto value = annotations.Get("tl.hcu.tls_packed_b4_as_b16")) {
+    const auto *imm = value.value().as<IntImmNode>();
+    ICHECK(imm) << "tl.hcu.tls_packed_b4_as_b16 must be IntImm";
+    node->tls_packed_b4_as_b16_ = imm->value != 0;
+  }
   data_ = std::move(node);
 }
 
@@ -351,7 +362,8 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
     const int alt = alt_;
     int read_tile_mn, read_tile_k;
     GetReadTileFromMlsTile(trans, info.tile_mn, info.tile_k, alt,
-                           info.element_bits, read_tile_mn, read_tile_k);
+                           info.element_bits, tls_packed_b4_as_b16_,
+                           read_tile_mn, read_tile_k);
     int warp_mn, warp_k;
     ComputeDsReadFormatWarpPartition(
         trans, static_cast<int>(block_mn), static_cast<int>(block_k),
@@ -677,15 +689,21 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   ICHECK(origin_mn_c && origin_k_c)
       << "ds_read_format requires static last-2 logical origins, got "
       << origin_mn << ", " << origin_k;
-  ICHECK_EQ(*origin_mn_c % tile_mn, 0)
+  int read_tile_mn = tile_mn, read_tile_k = tile_k;
+  if (!gemm_dep_.defined()) {
+    GetReadTileFromMlsTile(ds_trans, tile_mn, tile_k, alt_, lds_physical_bits,
+                           tls_packed_b4_as_b16_, read_tile_mn, read_tile_k);
+  }
+  const int slice_mn_align = tls_packed_b4_as_b16_ ? read_tile_mn : tile_mn;
+  ICHECK_EQ(*origin_mn_c % slice_mn_align, 0)
       << "ds_read_format slice origin_mn=" << *origin_mn_c
-      << " must be divisible by mls_tile_mn=" << tile_mn;
+      << " must be divisible by " << slice_mn_align;
   ICHECK_EQ(*origin_k_c % tile_k, 0)
       << "ds_read_format slice origin_k=" << *origin_k_c
       << " must be divisible by mls_tile_k=" << tile_k;
-  ICHECK_EQ(read_mn % tile_mn, 0)
+  ICHECK_EQ(read_mn % slice_mn_align, 0)
       << "ds_read_format slice extent_mn=" << read_mn
-      << " must be divisible by mls_tile_mn=" << tile_mn;
+      << " must be divisible by " << slice_mn_align;
   ICHECK_EQ(read_k % tile_k, 0)
       << "ds_read_format slice extent_k=" << read_k
       << " must be divisible by mls_tile_k=" << tile_k;
@@ -717,42 +735,58 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
     w_mn = meta->feeds_slot == 0 ? warp_m : warp_n;
     w_k = warp_k_part;
   } else {
-    const int alt = alt_;
-    const int element_bits = lds_physical_bits;
-    int read_tile_mn, read_tile_k;
-    GetReadTileFromMlsTile(ds_trans, tile_mn, tile_k, alt, element_bits,
-                           read_tile_mn, read_tile_k);
     ComputeDsReadFormatWarpPartition(
         ds_trans, static_cast<int>(read_mn), static_cast<int>(read_k),
         block_size, T.target, read_tile_mn, read_tile_k, w_mn, w_k);
   }
 
-  std::string dtype_str = DsReadFormatDTypeString(src->dtype);
-  std::string target_dtype_str = dst->dtype.is_float4_e2m1_unpacked()
-                                     ? "uint8_t"
-                                     : DsReadFormatDTypeString(dst->dtype);
+  const bool packed_b4_as_b16 = tls_packed_b4_as_b16_;
+  if (packed_b4_as_b16) {
+    ICHECK_EQ(alt_, 1) << "tls_packed_b4_as_b16 requires alt=1";
+    ICHECK(src->dtype.is_float4_e2m1fn() && dst->dtype.is_float4_e2m1fn())
+        << "tls_packed_b4_as_b16 requires packed float4_e2m1fn src and dst, "
+           "got src="
+        << src->dtype << " dst=" << dst->dtype;
+    ICHECK(lds_k % 4 == 0 && read_k % 4 == 0 && tile_k % 4 == 0 &&
+           *origin_k_c % 4 == 0)
+        << "tls_packed_b4_as_b16 requires K dimensions divisible by 4";
+  }
+  const int emit_lds_k = packed_b4_as_b16 ? (lds_k / 4) : lds_k;
+  const int emit_read_k = packed_b4_as_b16 ? (read_k / 4) : read_k;
+  const int emit_tile_k = packed_b4_as_b16 ? (tile_k / 4) : tile_k;
+  const int emit_lds_bits = packed_b4_as_b16 ? 16 : lds_physical_bits;
+  const int emit_reg_bits = packed_b4_as_b16 ? 16 : reg_bits;
+
+  std::string dtype_str =
+      packed_b4_as_b16 ? "half_t" : DsReadFormatDTypeString(src->dtype);
+  std::string target_dtype_str =
+      packed_b4_as_b16
+          ? "half_t"
+          : (dst->dtype.is_float4_e2m1_unpacked()
+                 ? "uint8_t"
+                 : DsReadFormatDTypeString(dst->dtype));
 
   std::stringstream ss;
   if (gemm_dep_.defined()) {
     const auto *dep = gemm_dep_.get();
     if (dep->feeds_slot == 0) {
       ss << "tl::mls::ds_read_format_tensor_a<tl::sequence<" << lds_mn << ", "
-         << lds_k << ">, tl::sequence<" << read_mn << ", " << read_k
-         << ">, tl::sequence<" << tile_mn << ", " << tile_k << ">, " << w_mn
-         << ", " << w_k << ", " << dtype_str << ", " << alt_ << ", "
+         << emit_lds_k << ">, tl::sequence<" << read_mn << ", " << emit_read_k
+         << ">, tl::sequence<" << tile_mn << ", " << emit_tile_k << ">, "
+         << w_mn << ", " << w_k << ", " << dtype_str << ", " << alt_ << ", "
          << (ds_trans ? "true" : "false")
          << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
-         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits
+         << target_dtype_str << ", " << emit_lds_bits << ", " << emit_reg_bits
          << ">";
     } else {
       int total_warp = block_size / TargetHcuGetWarpSize(T.target);
       ss << "tl::mls::ds_read_format_tensor_b<tl::sequence<" << lds_mn << ", "
-         << lds_k << ">, tl::sequence<" << read_mn << ", " << read_k
-         << ">, tl::sequence<" << tile_mn << ", " << tile_k << ">, "
+         << emit_lds_k << ">, tl::sequence<" << read_mn << ", " << emit_read_k
+         << ">, tl::sequence<" << tile_mn << ", " << emit_tile_k << ">, "
          << total_warp << ", " << w_mn << ", " << w_k << ", " << dtype_str
          << ", " << alt_ << ", " << (ds_trans ? "true" : "false")
          << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
-         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits;
+         << target_dtype_str << ", " << emit_lds_bits << ", " << emit_reg_bits;
       if (alt_ != 1) {
         ss << ", " << min_n_per_warp;
       }
@@ -760,12 +794,12 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
     }
   } else {
     ss << "tl::mls::ds_read_format_tensor_common<tl::sequence<" << lds_mn
-       << ", " << lds_k << ">, tl::sequence<" << read_mn << ", " << read_k
-       << ">, tl::sequence<" << tile_mn << ", " << tile_k << ">, " << w_mn
-       << ", " << w_k << ", " << dtype_str << ", " << alt_ << ", "
-       << (ds_trans ? "true" : "false")
+       << ", " << emit_lds_k << ">, tl::sequence<" << read_mn << ", "
+       << emit_read_k << ">, tl::sequence<" << tile_mn << ", " << emit_tile_k
+       << ">, " << w_mn << ", " << w_k << ", " << dtype_str << ", " << alt_
+       << ", " << (ds_trans ? "true" : "false")
        << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
-       << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits
+       << target_dtype_str << ", " << emit_lds_bits << ", " << emit_reg_bits
        << ">";
   }
 
@@ -779,10 +813,26 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
         << "ds_read_format src buffer rank must match src region rank, got "
            "shape.size()="
         << src_buf->shape.size() << " vs region rank=" << sr;
-    if (auto packed_offset = TryGetMlsPackedLeadingElemOffset(
-            src_buf, this->src_ranges, tile_mn, tile_k, ds_trans, T.target,
-            lds_physical_bits)) {
-      src_leading_elem_offset = packed_offset.value();
+    if (!packed_b4_as_b16) {
+      if (auto packed_offset = TryGetMlsPackedLeadingElemOffset(
+              src_buf, this->src_ranges, tile_mn, tile_k, ds_trans, T.target,
+              lds_physical_bits)) {
+        src_leading_elem_offset = packed_offset.value();
+      } else {
+        Array<PrimExpr> src_idx_leading;
+        DataType idx_dtype = src_buf->DefaultIndexType();
+        for (size_t j = 0; j + 2 < sr; ++j) {
+          src_idx_leading.push_back(this->src_ranges[j]->min);
+        }
+        src_idx_leading.push_back(make_const(idx_dtype, 0));
+        src_idx_leading.push_back(make_const(idx_dtype, 0));
+        Array<PrimExpr> src_offs = src_buf.OffsetOf(src_idx_leading);
+        ICHECK_EQ(src_offs.size(), 1u)
+            << "ds_read_format src OffsetOf expects a single flat offset, got "
+               "size="
+            << src_offs.size();
+        src_leading_elem_offset = src_offs[0];
+      }
     } else {
       Array<PrimExpr> src_idx_leading;
       DataType idx_dtype = src_buf->DefaultIndexType();
@@ -833,7 +883,9 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   call_args.push_back(dst_ptr);
   call_args.push_back(IntImm(DataType::Int(32), warp_id_offset));
   call_args.push_back(Cast(DataType::Int(32), origin_mn));
-  call_args.push_back(Cast(DataType::Int(32), origin_k));
+  call_args.push_back(
+      Cast(DataType::Int(32),
+           packed_b4_as_b16 ? floordiv(origin_k, 4) : origin_k));
 
   return Evaluate(Call(DataType::Handle(), builtin::call_extern(), call_args));
 }

@@ -274,18 +274,17 @@ template <typename LdsBlockSize, typename DsReadBlockSize, typename MlsTileSize,
           ::tl::index_t LdsBits = mls_elem_bits_v<DataType>,
           ::tl::index_t RegBits = mls_elem_bits_v<TargetType>>
 TL_DEVICE void ds_read_format_tensor_common(TL_LDS_ADDR void *smem_ptr,
-                                            TargetType *target,
+                                            void *target,
                                             ::tl::index_t warp_id_offset = 0,
                                             ::tl::index_t origin_mn = 0,
                                             ::tl::index_t origin_k = 0) {
   static constexpr ::tl::index_t ReadBlockSizeMN =
       DsReadBlockSize::at(::tl::number<0>{});
-  using Traits =
-      ds_read_format_traits<LdsBlockSize, DsReadBlockSize, MlsTileSize, WarpMN,
-                            WarpK, DataType, Alt, Trans, HcuArch, TargetType,
+  using UnpartitionedTraits =
+      ds_read_format_traits<LdsBlockSize, DsReadBlockSize, MlsTileSize, 1,
+                            1, DataType, Alt, Trans, HcuArch, TargetType,
                             LdsBits, RegBits>;
-  using DsFormatInst = typename Traits::DsFormatInst;
-
+  using DsFormatInst = typename UnpartitionedTraits::DsFormatInst;
   static constexpr ::tl::index_t WarpMN_no_recompute =
       std::min(WarpMN, ReadBlockSizeMN / DsFormatInst::kMN);
 

@@ -29,6 +29,7 @@ public:
   int alt_{1};
   bool hcu_linear_ds_read_{false};
   bool hcu_layout_ds_read_{false};
+  bool tls_packed_b4_as_b16_{false};
   mutable bool completed_ = false;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.DsReadFormat", DsReadFormatNode,

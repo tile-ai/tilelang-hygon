@@ -24,7 +24,7 @@ from tilelang.hcu.intrinsics.hcu_mmac_emitter_utils import (
 from tilelang.language.utils import get_buffer_region_from_load
 from tilelang.utils.language import is_fragment, retrieve_ptr
 from tilelang.backend.target import determine_target
-from tilelang.hcu.target import target_has_mmac_lit_lts
+from tilelang.hcu.target import target_get_mcpu, target_has_mmac_lit_lts
 from tvm import DataType, tirx
 from tvm.ir import Range
 from tvm.runtime import convert
@@ -128,6 +128,9 @@ class HCUMatrixCoreIntrinEmitter:
         mmac_k_dim: int | None = None,
         a_lds_descriptor=None,
         b_lds_descriptor=None,
+        a_tls_packed_b4_as_b16: bool = False,
+        b_tls_packed_b4_as_b16: bool = False,
+        packed_int4_signed: bool | None = None,
     ):
         self.a_dtype = _normalize_dtype_str(a_dtype)
         self.b_dtype = _normalize_dtype_str(b_dtype)
@@ -142,8 +145,11 @@ class HCUMatrixCoreIntrinEmitter:
         self.thread_bounds_min = int(thread_bounds_min)
         self.a_lds_descriptor = a_lds_descriptor
         self.b_lds_descriptor = b_lds_descriptor
+        self.a_tls_packed_b4_as_b16 = a_tls_packed_b4_as_b16
+        self.b_tls_packed_b4_as_b16 = b_tls_packed_b4_as_b16
         self.use_tf32 = bool(use_tf32)
         self.fp4_mmac_mode = str(fp4_mmac_mode)
+        self.packed_int4_signed = packed_int4_signed
         self.use_lts = bool(use_lts)
         if self.use_tf32:
             if a_dtype != "float32" or b_dtype != "float32":
@@ -240,6 +246,21 @@ class HCUMatrixCoreIntrinEmitter:
         M_DIM, N_DIM = self.M_DIM, self.N_DIM
         use_tf32 = self.use_tf32
         has_lit_lts = self.has_lit_lts
+
+        if self.packed_int4_signed is not None:
+            if (
+                target_get_mcpu(self.target) != "gfx946"
+                or self.a_dtype != "float4_e2m1fn"
+                or self.b_dtype != "float4_e2m1fn"
+                or out_dtype != "int32"
+                or self.fp4_mmac_mode != "native"
+                or k_dim != 64
+                or not self.use_lit
+            ):
+                raise ValueError("Packed INT4/UINT4 MMAC requires gfx946, packed B4 operands, native K64, int32 accumulation and LIT")
+            operand = "i4" if self.packed_int4_signed else "u4"
+            self.mmac_suffix = f"i32_16x16x64_{operand}_lit_clamp_lts"
+            return
 
         if in_dtype == "float32" and not use_tf32:
             suffix = f"16x16x{self.k_dim}_f32"
@@ -757,21 +778,10 @@ class HCUMatrixCoreIntrinEmitter:
         """Like ``ldmatrix_b``, but store slice ``ki`` into a full-K local buffer."""
         return self.ldmatrix_b(B_local_buf, B_shared_buf, ki, rk=rk, full_k=True)
 
-    def ldmatrix_mls_a(self, A_local_buf, A_mls_src: Buffer | BufferLoad | BufferRegion):
-        """MLS LDS -> 1D ``local`` in gemm ``body_rr`` layout (C ``ds_read_format_tensor_a``)."""
-        if self.block_k_warps != 1:
-            raise ValueError("ldmatrix_mls_a requires block_k_warps == 1 (MLS ds_read path)")
-        mls_trans = not self.a_transposed
-        lds_block_mn, lds_block_k, ds_read_mn, ds_read_k, origin_mn, origin_k = mls_full_and_read_mn_k(A_mls_src, mls_trans)
-        # Mls tile / LdsDesc follow the full write shape.
-        reg_bits = 8 if self.fp4_mmac_mode == "f8f6f4" else elem_bits(A_local_buf.dtype)
-        tile_mn, tile_k, lds_bits = self._resolve_mls_lds_protocol(
-            mls_trans,
-            lds_block_mn,
-            lds_block_k,
-            self.a_dtype,
-            self.a_lds_descriptor,
-        )
+    def _matrix_ds_read_access(self, src, mls_trans, dtype, local_dtype, descriptor, packed_b4_as_b16, what):
+        """Resolve logical LDS addressing and the physical matrix DS template arguments."""
+        lds_block_mn, lds_block_k, ds_read_mn, ds_read_k, origin_mn, origin_k = mls_full_and_read_mn_k(src, mls_trans)
+        tile_mn, tile_k, lds_bits = self._resolve_mls_lds_protocol(mls_trans, lds_block_mn, lds_block_k, dtype, descriptor)
         check_mls_slice_aligned_to_tile(
             origin_mn=origin_mn,
             origin_k=origin_k,
@@ -779,34 +789,57 @@ class HCUMatrixCoreIntrinEmitter:
             read_k=ds_read_k,
             tile_mn=tile_mn,
             tile_k=tile_k,
-            what="ldmatrix_mls_a",
+            what=what,
+        )
+        widened = self.fp4_mmac_mode == "f8f6f4"
+        if packed_b4_as_b16:
+            if not mls_trans or widened or lds_bits != 4 or elem_bits(local_dtype) != 4:
+                raise ValueError(f"{what}: packed FP4 TLS requires transposed B16 DS with packed FP4 registers")
+            if any(k_dim % 4 for k_dim in (lds_block_k, ds_read_k, tile_k, origin_k)):
+                raise ValueError(f"{what}: packed FP4 TLS requires K dimensions divisible by 4")
+            src_ptr = retrieve_ptr(src, "r", ignore_last_ndim=2)
+            read_pack = 4
+            dtype_str = target_dtype_str = "half_t"
+            emit_lds_bits = reg_bits = 16
+        else:
+            src_ptr = retrieve_mls_lds_base_ptr(
+                src, "r", tile_mn=tile_mn, tile_k=tile_k, mls_trans=mls_trans, target=self.target, lds_bits=lds_bits
+            )
+            read_pack = 1
+            dtype_str = hcu_mls_ds_read_dtype_str(dtype)
+            target_dtype_str = "uint8_t" if widened else hcu_mls_ds_read_dtype_str(local_dtype) if self.use_tf32 else None
+            emit_lds_bits = lds_bits if widened else None
+            reg_bits = 8 if widened else None
+        return src_ptr, origin_mn, origin_k // read_pack, dict(
+            lds_block_mn=lds_block_mn,
+            lds_block_k=lds_block_k // read_pack,
+            ds_read_mn=ds_read_mn,
+            ds_read_k=ds_read_k // read_pack,
+            tile_mn=tile_mn,
+            tile_k=tile_k // read_pack,
+            mls_trans=mls_trans,
+            dtype_str=dtype_str,
+            target=self.target,
+            target_dtype_str=target_dtype_str,
+            lds_bits=emit_lds_bits,
+            reg_bits=reg_bits,
+        )
+
+    def ldmatrix_mls_a(self, A_local_buf, A_mls_src: Buffer | BufferLoad | BufferRegion):
+        """Matrix DS read from LDS into A's full-K MMAC registers."""
+        if self.block_k_warps != 1:
+            raise ValueError("ldmatrix_mls_a requires block_k_warps == 1 (MLS ds_read path)")
+        src_ptr, origin_mn, origin_k, read_args = self._matrix_ds_read_access(
+            A_mls_src,
+            not self.a_transposed,
+            self.a_dtype,
+            A_local_buf.dtype,
+            self.a_lds_descriptor,
+            self.a_tls_packed_b4_as_b16,
+            "ldmatrix_mls_a",
         )
         template = build_ds_read_format_tensor_a_template(
-            lds_block_mn=lds_block_mn,
-            lds_block_k=lds_block_k,
-            ds_read_mn=ds_read_mn,
-            ds_read_k=ds_read_k,
-            tile_mn=tile_mn,
-            tile_k=tile_k,
-            warp_m=self.block_row_warps,
-            warp_k=self.block_k_warps,
-            mls_trans=mls_trans,
-            dtype_str=hcu_mls_ds_read_dtype_str(self.a_dtype),
-            target=self.target,
-            target_dtype_str=(
-                "uint8_t" if self.fp4_mmac_mode == "f8f6f4" else hcu_mls_ds_read_dtype_str(A_local_buf.dtype) if self.use_tf32 else None
-            ),
-            lds_bits=lds_bits if self.fp4_mmac_mode == "f8f6f4" else None,
-            reg_bits=reg_bits if self.fp4_mmac_mode == "f8f6f4" else None,
-        )
-        src_ptr = retrieve_mls_lds_base_ptr(
-            A_mls_src,
-            "r",
-            tile_mn=tile_mn,
-            tile_k=tile_k,
-            mls_trans=mls_trans,
-            target=self.target,
-            lds_bits=lds_bits,
+            warp_m=self.block_row_warps, warp_k=self.block_k_warps, **read_args
         )
         dst_ptr = retrieve_ptr(A_local_buf, "rw")
         warp_id_offset = self.scoped_warp_id_offset()
@@ -829,57 +862,25 @@ class HCUMatrixCoreIntrinEmitter:
         return _warp_ldmatrix_mls_a(A_local_buf, A_mls_src)
 
     def ldmatrix_mls_b(self, B_local_buf, B_mls_src: Buffer | BufferLoad | BufferRegion):
-        """MLS LDS -> 1D ``local`` in gemm ``body_rr`` layout (C ``ds_read_format_tensor_b``)."""
+        """Matrix DS read from LDS into B's full-K MMAC registers."""
         if self.block_k_warps != 1:
             raise ValueError("ldmatrix_mls_b requires block_k_warps == 1 (MLS ds_read path)")
-        mls_trans = self.b_transposed
-        lds_block_mn, lds_block_k, ds_read_mn, ds_read_k, origin_mn, origin_k = mls_full_and_read_mn_k(B_mls_src, mls_trans)
-        reg_bits = 8 if self.fp4_mmac_mode == "f8f6f4" else elem_bits(B_local_buf.dtype)
-        tile_mn, tile_k, lds_bits = self._resolve_mls_lds_protocol(
-            mls_trans,
-            lds_block_mn,
-            lds_block_k,
+        src_ptr, origin_mn, origin_k, read_args = self._matrix_ds_read_access(
+            B_mls_src,
+            self.b_transposed,
             self.b_dtype,
+            B_local_buf.dtype,
             self.b_lds_descriptor,
-        )
-        check_mls_slice_aligned_to_tile(
-            origin_mn=origin_mn,
-            origin_k=origin_k,
-            read_mn=ds_read_mn,
-            read_k=ds_read_k,
-            tile_mn=tile_mn,
-            tile_k=tile_k,
-            what="ldmatrix_mls_b",
+            self.b_tls_packed_b4_as_b16,
+            "ldmatrix_mls_b",
         )
         total_warp = self.threads // self.WARP_SIZE
         template = build_ds_read_format_tensor_b_template(
-            lds_block_mn=lds_block_mn,
-            lds_block_k=lds_block_k,
-            ds_read_mn=ds_read_mn,
-            ds_read_k=ds_read_k,
-            tile_mn=tile_mn,
-            tile_k=tile_k,
             total_warp=total_warp,
             warp_n=self.block_col_warps,
             warp_k=self.block_k_warps,
-            mls_trans=mls_trans,
-            dtype_str=hcu_mls_ds_read_dtype_str(self.b_dtype),
-            target=self.target,
-            target_dtype_str=(
-                "uint8_t" if self.fp4_mmac_mode == "f8f6f4" else hcu_mls_ds_read_dtype_str(B_local_buf.dtype) if self.use_tf32 else None
-            ),
-            lds_bits=lds_bits if self.fp4_mmac_mode == "f8f6f4" else None,
-            reg_bits=reg_bits if self.fp4_mmac_mode == "f8f6f4" else None,
             min_n_per_warp=self.min_n_per_warp,
-        )
-        src_ptr = retrieve_mls_lds_base_ptr(
-            B_mls_src,
-            "r",
-            tile_mn=tile_mn,
-            tile_k=tile_k,
-            mls_trans=mls_trans,
-            target=self.target,
-            lds_bits=lds_bits,
+            **read_args,
         )
         dst_ptr = retrieve_ptr(B_local_buf, "rw")
         warp_id_offset = self.scoped_warp_id_offset()

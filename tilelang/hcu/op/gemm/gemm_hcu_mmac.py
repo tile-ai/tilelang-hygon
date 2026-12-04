@@ -229,6 +229,12 @@ def _make_hcu_emitter(
     mmac_k_dim: int | None = None,
 ) -> HCUMatrixCoreIntrinEmitter:
     annotations = getattr(gemm.gemm_node, "annotations", None)
+    packed_int4_signed = None
+    if _has_annotation(annotations, "tl.hcu.packed_int4_signed"):
+        signed = _int_annotation(annotations, "tl.hcu.packed_int4_signed", -1)
+        if signed not in (0, 1):
+            raise ValueError("tl.hcu.packed_int4_signed must be 0 or 1")
+        packed_int4_signed = bool(signed)
     use_lit = _resolve_hcu_mmac_lit(
         annotations,
         target,
@@ -261,6 +267,9 @@ def _make_hcu_emitter(
         use_lts=bool(_int_annotation(annotations, "trans_c")) and target_has_mmac_lit_lts(target),
         a_lds_descriptor=(annotations or {}).get("tl.hcu_a_lds_descriptor"),
         b_lds_descriptor=(annotations or {}).get("tl.hcu_b_lds_descriptor"),
+        a_tls_packed_b4_as_b16=bool(_int_annotation(annotations, "tl.hcu_a_tls_packed_b4_as_b16")),
+        b_tls_packed_b4_as_b16=bool(_int_annotation(annotations, "tl.hcu_b_tls_packed_b4_as_b16")),
+        packed_int4_signed=packed_int4_signed,
     )
 
 

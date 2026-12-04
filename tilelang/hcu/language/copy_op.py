@@ -162,8 +162,11 @@ def matrix_load(
 def _validate_tls_dst(op, src_buffer, extent, sample_num):
     """Validate the destination tile and each sample's padded K span."""
     dtype = DataType(src_buffer.dtype)
-    if dtype.lanes != 1 or dtype.bits not in (8, 16):
-        raise ValueError(f"{op} requires scalar 8-bit or 16-bit elements, got {dtype}")
+    # Packed float4_e2m1fn sources are transported as native B16 requests that
+    # carry 4 four-bit elements each, so a request spans 128 logical channels.
+    packed_b4 = str(dtype) == "float4_e2m1fn"
+    if dtype.lanes != 1 or (not packed_b4 and dtype.bits not in (8, 16)):
+        raise ValueError(f"{op} requires scalar 8-bit or 16-bit elements or packed float4_e2m1fn, got {dtype}")
     channels = 64 * 8 // dtype.bits
     if isinstance(sample_num, bool) or not isinstance(sample_num, (int, tirx.IntImm)):
         raise ValueError("img2col_load sample_num must be a positive compile-time integer")
@@ -212,18 +215,18 @@ def img2col_load(
     bypass_l1: bool = False,
     annotations: dict | None = None,
 ):
-    """Load an NHWC convolution tile of scalar 8-bit or 16-bit elements through HCU TLS.
+    """Load an NHWC convolution tile of packed E2M1, B8 or B16 elements through HCU TLS.
 
     The contiguous NHWC source supplies ``N,H,W,C``. ``output_coord`` is
     ``(ox, oy, on)`` and may contain block indices. ``coffset`` selects a
-    group of 32 B16 or 64 B8 channels and may contain a loop index.
+    group of 32 B16, 64 B8 or 128 packed E2M1 channels and may contain a loop index.
     ``sample_idx`` selects a
     row-major filter tap; ``sample_num`` consecutive taps share the destination
     K evenly. Each sample's K span must be a positive multiple of its channel
     group size, with channel padding included. K is sample-major, channel-minor. The input
     retains its real C; shared/fragment/GEMM must declare the padded total K.
     The complete destination is covered by single-sample requests of 16 or 32
-    pixels by 32 channels for B16 or 64 channels for B8.
+    pixels by one channel group. Packed E2M1 uses B16 transport without unpacking.
     A uniform dynamic tap selects an immediate case.
     Square filters of size 1, 3, 5 or 7 are supported.
     N/H/W may be dynamic; each runtime extent must be in [1, 65535] and
@@ -320,11 +323,11 @@ def filter_load(
     bypass_l1: bool = False,
     annotations: dict | None = None,
 ):
-    """Load contiguous ``(OC, KH, KW, IC)`` weights of scalar 8-bit or 16-bit elements using HCU TLS.
+    """Load contiguous ``(OC, KH, KW, IC)`` packed E2M1, B8 or B16 weights using HCU TLS.
 
     ``dst`` is ``(blockN, blockK * sample_num)``, where blockK is the padded
-    channel span per sample, a positive multiple of 32 for B16 or 64
-    for B8. Its K order matches
+    channel span per sample, a positive multiple of 32 for B16, 64
+    for B8 or 128 for packed E2M1. Its K order matches
     ``img2col_load``: sample-major, channel-minor. ``output_channel`` selects
     the first OC; ``coffset`` selects the first channel group within every
     sample. KH/KW are inferred and must be equal and in {1, 3, 5, 7}.

@@ -710,6 +710,10 @@ private:
       int wm, wk, tile_mn, tile_k;
       Optional<MlsLdsDescriptor> current;
       const bool is_tls = writer.call->op.same_as(TlsImg2ColLoad::Get());
+      ICHECK(!selected.defined() || !buffer->dtype.is_float4_e2m1fn() ||
+             has_tls == is_tls)
+          << "Packed FP4 TLS and native FP4 MLS cannot write the same LDS "
+             "buffer";
       if (is_tls) {
         const auto tls = Downcast<TlsImg2ColLoad>(ParseOperator(site));
         const int element_bits = tls->src->dtype.bits();
@@ -845,8 +849,8 @@ private:
                           const CallNode *site = nullptr) const {
     auto result = AnnotateGemmHcuMlsFlags(annotations, gemm, collector_);
     for (bool feeds_a : {true, false}) {
-      auto descriptor =
-          LookupOperandLdsDescriptor(feeds_a ? gemm->a_ : gemm->b_, site);
+      const Buffer &operand = feeds_a ? gemm->a_ : gemm->b_;
+      auto descriptor = LookupOperandLdsDescriptor(operand, site);
       if (descriptor.defined()) {
         const char *key =
             feeds_a ? attr::kHcuALdsDescriptor : attr::kHcuBLdsDescriptor;
@@ -855,6 +859,12 @@ private:
               Downcast<MlsLdsDescriptor>(existing.value()), descriptor.value()))
               << "GEMM operand has a conflicting LDS descriptor";
         result.Set(key, descriptor.value());
+        if (IsSharedBuffer(operand) && operand->dtype.is_float4_e2m1fn() &&
+            collector_->ProducerIsTlsImg2ColLoad(operand)) {
+          result.Set(feeds_a ? "tl.hcu_a_tls_packed_b4_as_b16"
+                             : "tl.hcu_b_tls_packed_b4_as_b16",
+                     Integer(1));
+        }
       }
     }
     return result;
@@ -2434,6 +2444,9 @@ private:
             << "TLS img2col requires the MLS trans format reader";
         ICHECK(!ds->gemm_dep_.defined() || ds->gemm_dep_.value()->trans)
             << "TLS img2col ds_read_format requires a trans=1 GEMM consumer";
+        if (ds->src->dtype.is_float4_e2m1fn()) {
+          annotations.Set("tl.hcu.tls_packed_b4_as_b16", Integer(1));
+        }
       }
       if (!ds->hcu_linear_ds_read_) {
         if (auto descriptor = LookupReaderLdsDescriptor(*ds.get())) {
