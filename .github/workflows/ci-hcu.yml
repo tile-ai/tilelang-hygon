@@ -148,10 +148,12 @@ jobs:
 
       - name: Sync submodules
         run: |
+          # 容器以 root 运行，workspace 由 runner 用户创建，git>=2.35 会拒绝
+          git config --global --add safe.directory "$PWD"
           for i in $(seq 0 9); do
             echo "submodule sync attempt ${i}"
-            git submodule sync --recursive
-            if git submodule update --init --recursive; then
+            # 必须放进 if 里，否则 sh -e 会立刻退出，重试形同虚设
+            if git submodule sync --recursive && git submodule update --init --recursive; then
               echo "download submodule success"
               break
             fi
