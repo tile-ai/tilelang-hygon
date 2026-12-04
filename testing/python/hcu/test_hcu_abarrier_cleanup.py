@@ -83,9 +83,7 @@ def test_cleanup_normalizes_explicit_exit(wdra, has_sync, guarded_unroll):
 
     lowered = lower_cleanup(make_body, wdra=wdra)
     calls = [stmt.value for stmt in lowered.seq if isinstance(stmt, tir.Evaluate)]
-    sync_calls = [
-        call for call in calls if call.op.name == "tirx.tvm_storage_sync"
-    ]
+    sync_calls = [call for call in calls if call.op.name == "tirx.tvm_storage_sync"]
     assert len(sync_calls) == 1
     tail = len(lowered.seq) - slot_count - 1
     assert isinstance(lowered.seq[tail - 1], tir.IfThenElse)
