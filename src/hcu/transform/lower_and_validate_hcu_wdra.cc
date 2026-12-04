@@ -6,6 +6,7 @@
 #include "hcu/target_utils.h"
 #include "hcu_wdra_op_classify.h"
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/analysis.h>
@@ -473,54 +474,208 @@ private:
         merged.insert(merged.end(), site.prologue.begin(), site.prologue.end());
         merged.push_back(fork);
         merged.insert(merged.end(), site.epilogue.begin(), site.epilogue.end());
-        Stmt new_body = EnsureFinalSharedSync(merged);
-        return AttrStmt(op->node, op->attr_key, op->value, new_body);
+        return AttrStmt(op->node, op->attr_key, op->value, SeqStmt(merged));
       }
     }
     return StmtExprMutator::VisitStmt_(op);
   }
 };
 
-class AppendHcuABarrierInvalidation : public StmtMutator {
+template <typename Visit>
+bool VisitStaticUnroll(const ForNode *op, arith::Analyzer *analyzer,
+                       Visit visit) {
+  PrimExpr extent = analyzer->Simplify(op->extent);
+  PrimExpr step =
+      analyzer->Simplify(op->step.value_or(IntImm(op->loop_var.dtype(), 1)));
+  const auto *count = as_const_int(extent);
+  const auto *stride = as_const_int(step);
+  if (!as_const_int(analyzer->Simplify(op->min)) || !count || !stride ||
+      *stride <= 0) {
+    return false;
+  }
+  for (int64_t offset = 0; offset < *count;) {
+    PrimExpr value =
+        analyzer->Simplify(op->min + IntImm(op->loop_var.dtype(), offset));
+    if (!visit(Substitute(op->body, {{op->loop_var, value}}))) {
+      return false;
+    }
+    if (*count - offset <= *stride) {
+      break;
+    }
+    offset += *stride;
+  }
+  return true;
+}
+
+class CollectHcuABarrierInitIds : public StmtExprVisitor {
+public:
+  std::set<int> ids;
+
 private:
+  void VisitStmt_(const ForNode *op) final {
+    bool id_uses_loop_var = false;
+    if (op->kind == ForKind::kUnrolled) {
+      PostOrderVisit(op->body, [&](const ObjectRef &node) {
+        const auto *call = node.as<CallNode>();
+        if (call != nullptr && call->op.same_as(abarrier_init())) {
+          id_uses_loop_var |= UsesVar(call->args[0], [&](const VarNode *var) {
+            return var == op->loop_var.get();
+          });
+        }
+      });
+    }
+    if (!id_uses_loop_var) {
+      return StmtExprVisitor::VisitStmt_(op);
+    }
+
+    // Codegen may unroll this loop after the cleanup pass. Enumerate its
+    // iterations only for ID collection, leaving the actual loop unchanged.
+    ICHECK(VisitStaticUnroll(op, &analyzer_, [&](const Stmt &body) {
+      VisitStmt(body);
+      return true;
+    }))
+        << "HCU abarrier cleanup requires static abarrier_init loop bounds";
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    PrimExpr condition = analyzer_.Simplify(op->condition);
+    if (is_one(condition)) {
+      VisitStmt(op->then_case);
+    } else if (is_zero(condition)) {
+      if (op->else_case.defined()) {
+        VisitStmt(op->else_case.value());
+      }
+    } else {
+      StmtExprVisitor::VisitStmt_(op);
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(abarrier_init())) {
+      PrimExpr expr = analyzer_.Simplify(op->args[0]);
+      const auto *id = as_const_int(expr);
+      ICHECK(id != nullptr)
+          << "HCU abarrier cleanup requires constant abarrier_init IDs "
+             "or IDs from statically unrolled loops";
+      ICHECK_GE(*id, 0);
+      ICHECK_LT(*id, 16);
+      ids.insert(static_cast<int>(*id));
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  arith::Analyzer analyzer_;
+};
+
+bool IsWaveZero(const PrimExpr &condition) {
+  const auto *eq = condition.as<EQNode>();
+  if (!eq || (!is_zero(eq->a) && !is_zero(eq->b))) {
+    return false;
+  }
+  const auto *call = (is_zero(eq->a) ? eq->b : eq->a).as<CallNode>();
+  if (!call) {
+    return false;
+  }
+  if (call->op.same_as(get_wave_id())) {
+    return true;
+  }
+  if (call->op.same_as(builtin::call_extern()) && call->args.size() == 1) {
+    const auto *name = call->args[0].as<StringImmNode>();
+    return name && name->value == "__builtin_hcu_get_wave_id";
+  }
+  return false;
+}
+
+// Recognize statements that only invalidate slots at the common CTA exit.
+bool CollectExitInvalidations(const Stmt &stmt, arith::Analyzer *analyzer,
+                              std::set<int> *ids) {
+  if (const auto *eval = stmt.as<EvaluateNode>()) {
+    const auto *call = eval->value.as<CallNode>();
+    if (!call || !call->op.same_as(abarrier_inv())) {
+      return false;
+    }
+    PrimExpr expr = analyzer->Simplify(call->args[0]);
+    const auto *id = as_const_int(expr);
+    if (!id || *id < 0 || *id >= 16) {
+      return false;
+    }
+    ids->insert(static_cast<int>(*id));
+    return true;
+  }
+  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+    for (const Stmt &item : seq->seq) {
+      if (!CollectExitInvalidations(item, analyzer, ids)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (const auto *loop = stmt.as<ForNode>()) {
+    return loop->kind == ForKind::kUnrolled &&
+           VisitStaticUnroll(loop, analyzer, [&](const Stmt &body) {
+             return CollectExitInvalidations(body, analyzer, ids);
+           });
+  }
+  if (const auto *branch = stmt.as<IfThenElseNode>()) {
+    return !branch->else_case.defined() && IsWaveZero(branch->condition) &&
+           CollectExitInvalidations(branch->then_case, analyzer, ids);
+  }
+  return false;
+}
+
+class FinalizeHcuBarriers : public StmtMutator {
+public:
+  FinalizeHcuBarriers(bool require_sync, bool cleanup_abarriers)
+      : require_sync_(require_sync), cleanup_abarriers_(cleanup_abarriers) {}
+
+private:
+  bool require_sync_;
+  bool cleanup_abarriers_;
+
   Stmt VisitStmt_(const AttrStmtNode *op) final {
     if (op->attr_key != tirx::attr::thread_extent ||
         Downcast<IterVar>(op->node)->thread_tag != "threadIdx.x") {
       return StmtMutator::VisitStmt_(op);
     }
 
-    std::set<int> ids;
-    PostOrderVisit(op->body, [&](const ObjectRef &node) {
-      const auto *call = node.as<CallNode>();
-      if (call == nullptr || !call->op.same_as(abarrier_init())) {
-        return;
+    CollectHcuABarrierInitIds collect;
+    if (cleanup_abarriers_) {
+      collect(op->body);
+    }
+    Array<Stmt> body{op->body};
+    if (const auto *seq = op->body.as<SeqStmtNode>()) {
+      body = seq->seq;
+    }
+    size_t exit_begin = body.size();
+    arith::Analyzer analyzer;
+    if (cleanup_abarriers_) {
+      while (exit_begin > 0) {
+        std::set<int> explicit_ids;
+        if (!CollectExitInvalidations(body[exit_begin - 1], &analyzer,
+                                      &explicit_ids) ||
+            explicit_ids.empty()) {
+          break;
+        }
+        collect.ids.insert(explicit_ids.begin(), explicit_ids.end());
+        --exit_begin;
       }
-      const auto *id = call->args[0].as<IntImmNode>();
-      ICHECK(id != nullptr)
-          << "HCU abarrier cleanup requires constant abarrier_init IDs";
-      ICHECK_GE(id->value, 0);
-      ICHECK_LT(id->value, 16);
-      ids.insert(static_cast<int>(id->value));
-    });
-    if (ids.empty()) {
+    }
+    if (collect.ids.empty() && !require_sync_) {
       return ffi::GetRef<Stmt>(op);
     }
 
-    Array<Stmt> invalidations;
-    for (int id : ids) {
-      invalidations.push_back(Evaluate(Call(DataType::Void(), abarrier_inv(),
-                                            {IntImm(DataType::Int(32), id)})));
+    // Emit the union of initialized and explicitly invalidated slots outside
+    // any wave guard. The CTA has finished using all of them at this point.
+    Array<Stmt> work(body.begin(), body.begin() + exit_begin);
+    Array<Stmt> cleanup;
+    for (int id : collect.ids) {
+      cleanup.push_back(Evaluate(Call(DataType::Void(), abarrier_inv(),
+                                      {IntImm(DataType::Int(32), id)})));
     }
-    Stmt cleanup = SeqStmt::Flatten(invalidations);
-    Array<Stmt> body;
-    if (const auto *seq = op->body.as<SeqStmtNode>()) {
-      body = seq->seq;
-    } else {
-      body.push_back(op->body);
-    }
+    // WDRA and ABarrier cleanup share the same full-CTA rendezvous.
     AttrStmt result = ffi::GetRef<AttrStmt>(op);
     result.CopyOnWrite()->body =
-        SeqStmt::Flatten(EnsureFinalSharedSync(body), cleanup);
+        SeqStmt::Flatten(EnsureFinalSharedSync(work), SeqStmt::Flatten(cleanup));
     return result;
   }
 };
@@ -579,7 +734,7 @@ private:
 
     // The lowered WDRA fork is the get_wave_id() upper-bound ladder.  Do not
     // mistake unrelated prologue control flow for the producer branch.
-    if (before_fork_ && !ParseWaveUpperBound(op->condition).has_value()) {
+    if (!ParseWaveUpperBound(op->condition).has_value()) {
       StmtExprVisitor::VisitStmt_(op);
       return;
     }
@@ -697,13 +852,15 @@ bool ShouldApplyHcuWdra(const PrimFunc &f, const Target &target,
   return enabled;
 }
 
-PrimFunc ApplyLowerAndValidateHcuWdra(PrimFunc f) {
+PrimFunc ApplyLowerAndValidateHcuWdra(PrimFunc f, bool cleanup_abarriers) {
   auto target = f->GetAttr<Target>(tvm::attr::kTarget);
   ICHECK(target.defined()) << "LowerAndValidateHcuWdra requires target attr";
 
   int waves_per_tg = 0;
   LowerHcuWdraRewriter lower(&waves_per_tg);
   f.CopyOnWrite()->body = lower(f->body);
+  FinalizeHcuBarriers finalize(true, cleanup_abarriers);
+  f.CopyOnWrite()->body = finalize(f->body);
 
   ValidateHcuWdraVisitor validator(waves_per_tg);
   validator.ValidateFunction(f->body);
@@ -728,13 +885,13 @@ Pass LowerAndValidateHcuWdra() {
     if (!f->HasNonzeroAttr(tirx::attr::kIsGlobalFunc)) {
       return f;
     }
+    bool cleanup_abarriers = TargetSupportsHcuABarrier(target.value());
     if (ShouldApplyHcuWdra(f, target.value(), ctx)) {
-      f = ApplyLowerAndValidateHcuWdra(f);
+      return ApplyLowerAndValidateHcuWdra(f, cleanup_abarriers);
     }
-    // Keep cleanup independent of WDRA and after its role validation.
-    if (TargetSupportsHcuABarrier(target.value())) {
-      AppendHcuABarrierInvalidation append_invalidation;
-      f.CopyOnWrite()->body = append_invalidation(f->body);
+    if (cleanup_abarriers) {
+      FinalizeHcuBarriers finalize(false, true);
+      f.CopyOnWrite()->body = finalize(f->body);
     }
     return f;
   };
