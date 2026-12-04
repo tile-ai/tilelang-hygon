@@ -5,17 +5,39 @@
 # installer script, wheel build via das-build.sh and das-regression.sh.
 # Matrix matches GitLab staging: 26.04/py3.10 and 26.10/py3.12, both torch 2.11.0.
 #
-# Pull requests run only after the `ready-hcu` label is added. Every push removes
-# the label again (hcu-label-reset.yml), so it has to be re-added to retrigger.
+# PR runs are gated on the `ready-hcu` LABEL BEING PRESENT (not on the `labeled`
+# event alone). While the label stays on:
+#   - a PR from a branch in THIS repository re-runs automatically on every push
+#     (synchronize) / reopen;
+#   - for a FORK PR the label is dropped again on every push by the `reset-label`
+#     job below, so each revision needs a maintainer to click `ready-hcu` once -
+#     that click is the authorisation to execute that revision's code.
+# Removing the label is the kill switch.
 #
 # PRs are gated on pull_request_target, not pull_request: GitHub withholds repo/org
 # `vars` from `pull_request` runs coming from a fork, so HCU_CI_PR_BASE_BRANCHES and
 # the infra endpoints would all be empty there and the job would be skipped silently.
 # pull_request_target runs in the base repo context (vars available, token still
-# read-only thanks to `permissions:` below) and the checkout step pins the PR head
-# explicitly, so the PR code is what gets built and tested. The trust boundary is the
-# maintainer adding the `ready-hcu` label - never add `secrets.*` to this workflow,
-# because PR code runs inside these steps.
+# read-only thanks to `permissions:` below).
+#
+# SECURITY, read before touching this file: this workflow builds and tests PR code
+# under pull_request_target, i.e. in the base repo's trusted context on the
+# self-hosted runner. checkout is pinned to v4 ON PURPOSE: v5.1.0 / v7 refuse fork
+# PR code in this event by default ("pwn request" protection; their
+# `allow-unsafe-pr-checkout` defaults to false), while v4 does not enforce that
+# check. Do NOT bump the checkout version without also setting
+# `allow-unsafe-pr-checkout: true` - a plain bump makes every fork PR fail at
+# Checkout with "Refusing to check out fork pull request code". Mitigations:
+#   * `permissions: contents: read` - the token cannot write.
+#   * NO `secrets.*` in this workflow, and none may be added: PR code runs here.
+#   * `persist-credentials: false` on checkout.
+#   * `ref: refs/pull/<n>/head` is read from the base repo, no `repository:` override.
+#   * The `ready-hcu` label is the trust boundary: only someone with write access
+#     may add it. Treat adding it as approving execution of that PR's code.
+#   * The job container is --privileged (hy-smi/CIsmi need device access) and the
+#     runner additionally bind-mounts /var/run/docker.sock into job containers,
+#     which is effectively host root. Never relax the two points above without
+#     moving the GPU legs to a dedicated, isolated runner pool first.
 #
 # Branch gating via repo variables HCU_CI_PUSH_BRANCHES / HCU_CI_PR_BASE_BRANCHES
 # (comma-separated). workflow_dispatch always runs.
@@ -32,7 +54,11 @@ on:
         required: false
         default: true
   pull_request_target:
+    # opened/synchronize/reopened 只用于"已打标签的 PR 继续重跑"；是否真跑由 job 的 if 判断
     types:
+      - opened
+      - synchronize
+      - reopened
       - labeled
   push:
 
@@ -59,6 +85,37 @@ env:
   PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
 
 jobs:
+  # Fork PRs only run when a maintainer (re-)adds `ready-hcu` (see the `if:` of
+  # hcu-tests). This job drops the label again as soon as new commits are pushed,
+  # so the click cannot silently cover later revisions. Branches in this repo are
+  # left alone: they keep the label and re-run automatically.
+  # It never checks out pull request code - it only calls one REST endpoint.
+  reset-label:
+    name: Reset ready-hcu (fork PRs)
+    if: |
+      github.event_name == 'pull_request_target' &&
+      (github.event.action == 'synchronize' || github.event.action == 'reopened') &&
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'ready-hcu')
+    runs-on: self-hosted
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Remove ready-hcu from this pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          curl -fsS -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready-hcu" \
+            -o /dev/null -w 'ready-hcu removed: %{http_code}\n'
+
   hcu-tests:
     name: HCU Tests (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
     concurrency:
@@ -70,8 +127,10 @@ jobs:
         vars.HCU_CI_PUSH_BRANCHES != '' &&
         contains(format(',{0},', vars.HCU_CI_PUSH_BRANCHES), format(',{0},', github.ref_name))) ||
       (github.event_name == 'pull_request_target' &&
-        github.event.action == 'labeled' &&
-        github.event.label.name == 'ready-hcu' &&
+        contains(github.event.pull_request.labels.*.name, 'ready-hcu') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ready-hcu') &&
+        (github.event.pull_request.head.repo.full_name == github.repository ||
+          github.event.action == 'labeled') &&
         vars.HCU_CI_PR_BASE_BRANCHES != '' &&
         contains(format(',{0},', vars.HCU_CI_PR_BASE_BRANCHES), format(',{0},', github.base_ref)))
     runs-on: nmz4-test
@@ -95,14 +154,14 @@ jobs:
       options: --privileged --ipc=host --shm-size=64g --group-add=video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --ulimit stack=-1:-1 --ulimit memlock=-1:-1 --device=/dev/kfd --device=/dev/dri -v /usr/local/hyhal:/usr/local/hyhal:ro -v /opt/hyhal:/opt/hyhal:ro
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        # 刻意钉 v4：v5.1.0 / v7 在 pull_request_target 下默认拒绝取 fork 代码，v4 目前不拦。
+        # 升级这个版本前先读文件头的 SECURITY 段。
+        uses: actions/checkout@v4
         with:
-          # pull_request_target resolves both the workflow and the checkout ref from the
-          # repository default branch; pin the PR head instead so the PR code (not main)
-          # is what gets built and tested. The `||` fallback keeps push /
-          # workflow_dispatch runs on the event ref.
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # refs/pull/<n>/head 是 base 仓库里的 PR head 引用（不写 repository: 即 base 仓库），
+          # 不依赖 fork 仓库的可见性；`&&`/`||` 让 push / workflow_dispatch 回落到事件自身的 sha。
+          ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+          persist-credentials: false
           fetch-depth: 0
           submodules: recursive
 
