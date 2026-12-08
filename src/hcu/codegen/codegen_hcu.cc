@@ -2357,8 +2357,10 @@ void CodeGenTileLangHCU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
 void CodeGenTileLangHCU::PrintVecBinaryOp(const std::string &op, DataType t,
                                           PrimExpr lhs, PrimExpr rhs,
                                           std::ostream &os) { // NOLINT(*)
-  if (t.is_float() && t.bits() == 32 && t.lanes() >= 2 && t.lanes() % 2 == 0 &&
-      t.lanes() <= 4) {
+  const bool bf16_mul = t.is_bfloat16() && op == "*" &&
+                        (t.lanes() == 2 || t.lanes() == 4 || t.lanes() == 8);
+  if (bf16_mul || (t.is_float() && t.bits() == 32 && t.lanes() >= 2 &&
+                   t.lanes() % 2 == 0 && t.lanes() <= 4)) {
     std::string tl_func;
     if (op == "+") {
       tl_func = "add2";
@@ -2410,8 +2412,10 @@ void CodeGenTileLangHCU::EmitPackedX2Call(const std::string &tl_func,
                                           DataType t,
                                           const std::vector<PrimExpr> &args,
                                           std::ostream &os) { // NOLINT(*)
-  ICHECK(t.is_float() && t.bits() == 32 && t.lanes() >= 2 && t.lanes() <= 4 &&
-         t.lanes() % 2 == 0);
+  const bool bf16_mul = t.is_bfloat16() && tl_func == "mul2";
+  ICHECK((bf16_mul && t.lanes() <= 8) ||
+         (t.is_float() && t.bits() == 32 && t.lanes() <= 4));
+  ICHECK(t.lanes() >= 2 && t.lanes() % 2 == 0);
   ICHECK(tl_func == "add2" || tl_func == "sub2" || tl_func == "mul2");
 
   std::string sret = name_supply_->FreshName("_");
@@ -2430,14 +2434,23 @@ void CodeGenTileLangHCU::EmitPackedX2Call(const std::string &tl_func,
 
   static constexpr char kFields[] = {'x', 'y', 'z', 'w'};
   for (int pair = 0; pair < t.lanes() / 2; ++pair) {
-    int field_index = pair * 2;
+    int field_index = bf16_mul ? pair : pair * 2;
     ICHECK_LT(field_index, 4);
     std::string field(1, kFields[field_index]);
 
     this->PrintIndent();
-    stream << "*(float2*)(&(" << sret << "." << field << ")) = tl::" << tl_func
-           << "(*(float2*)(&(" << packed_vecs[0] << "." << field
-           << ")), *(float2*)(&(" << packed_vecs[1] << "." << field << ")));\n";
+    if (bf16_mul) {
+      stream << sret << "." << field
+             << " = __builtin_bit_cast(unsigned int, tl::mul2("
+             << "__builtin_bit_cast(bfloat16x2, " << packed_vecs[0] << "."
+             << field << "), __builtin_bit_cast(bfloat16x2, " << packed_vecs[1]
+             << "." << field << ")));\n";
+    } else {
+      stream << "*(float2*)(&(" << sret << "." << field
+             << ")) = tl::" << tl_func << "(*(float2*)(&(" << packed_vecs[0]
+             << "." << field << ")), *(float2*)(&(" << packed_vecs[1] << "."
+             << field << ")));\n";
+    }
   }
   EndScope(ssa_scope);
   os << sret;

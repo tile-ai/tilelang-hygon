@@ -326,8 +326,18 @@ TL_DEVICE bfloat16x2 sub2(bfloat16x2 a, bfloat16x2 b) {
 }
 
 TL_DEVICE bfloat16x2 mul2(bfloat16x2 a, bfloat16x2 b) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx946__) &&                  \
+    __has_builtin(__builtin_hcu_pk_mul_bf16)
+  using pair_type = short __attribute__((ext_vector_type(2)));
+  // Each result uses matching halves: low selectors 00, high selectors 11.
+  return __builtin_bit_cast(
+      bfloat16x2,
+      __builtin_hcu_pk_mul_bf16(__builtin_bit_cast(pair_type, a),
+                                __builtin_bit_cast(pair_type, b), 0, 3));
+#else
   return bfloat16x2{bfloat16_t(float(a.x) * float(b.x)),
                     bfloat16_t(float(a.y) * float(b.y))};
+#endif
 }
 
 TL_DEVICE bfloat16x2 fma2(bfloat16x2 a, bfloat16x2 b, bfloat16x2 c) {
