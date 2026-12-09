@@ -64,6 +64,24 @@ TL_DEVICE void abarrier_wait(int abar_id, int phase) {
 #endif
 }
 
+// Poll in SALU while preserving the backend's STATUS[11] and EXEC checks.
+TL_DEVICE void abarrier_wait_poll(int abar_id, int phase) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  unsigned ready, status;
+  asm volatile("1: s_abarrier_test_wait %0, %2, %3\n\t"
+               "s_getreg_b32 %1, hwreg(HW_REG_STATUS, 11, 1)\n\t"
+               "s_cmp_lg_u32 %0, 0\n\t"
+               "s_cbranch_scc1 2f\n\t"
+               "s_cmp_eq_u32 %1, 0\n\t"
+               "s_cbranch_scc1 2f\n\t"
+               "s_cbranch_execnz 1b\n\t"
+               "2:"
+               : "=&s"(ready), "=&s"(status)
+               : "s"(abar_id), "s"(phase)
+               : "scc", "memory");
+#endif
+}
+
 TL_DEVICE void abarrier_seq(int abar_id) {
 #if defined(__HIP_DEVICE_COMPILE__)
   __builtin_hcu_s_abarrier_seq(abar_id);
