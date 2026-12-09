@@ -51,15 +51,16 @@ FP16_TUNING = dict(
     matrix_store_batch_atoms=2,
     dynamic_nhw=False,
 )
-INT8_TUNING = dict(**COMMON_TUNING, block_K=128, num_persistent_blocks=96)
+INT8_TUNING = dict(**COMMON_TUNING, block_K=128, num_persistent_blocks=96, group_oc_tiles_on_die=True)
 MMAC_K = {"fp16": 16, "int8": 32}
 
 
-def _case_label(dtype, case, dsl_matrix_store):
+def _case_label(dtype, case, dsl_matrix_store, use_s_barrier):
     if dtype == "fp16":
         return case
     store = "-dsl" if dsl_matrix_store else ""
-    return f"int8-{case}{store}"
+    sync = "-s-barrier" if use_s_barrier else ""
+    return f"int8-{case}{store}{sync}"
 
 
 def _select_cases(dtype, case, output_dtype):
@@ -94,13 +95,13 @@ def run_case(args, directory):
     is_int8 = args.dtype == "int8"
     config = CASES[args.dtype][args.case]
     requantize = config.get("requantize", False)
-    label = _case_label(args.dtype, args.case, args.dsl_matrix_store)
+    label = _case_label(args.dtype, args.case, args.dsl_matrix_store, args.s_barrier)
     if is_int8:
         from perf.convolution.conv_int8_api import get_conv_int8_kernel as get_kernel
 
-        options = {**INT8_TUNING, **config}
-        if args.group_oc_tiles_on_die:
-            options["group_oc_tiles_on_die"] = True
+        options = {**INT8_TUNING, **config, "use_s_barrier": args.s_barrier}
+        if args.group_oc_tiles_on_die is not None:
+            options["group_oc_tiles_on_die"] = args.group_oc_tiles_on_die
         if args.dsl_matrix_store:
             options["use_dsl_matrix_store"] = True
         if args.batch is not None:
@@ -145,6 +146,7 @@ def run_case(args, directory):
     )
     if is_int8:
         result["epilogue"] = "requant" if requantize else "dequant"
+        result["pipeline"] = "s-barrier" if args.s_barrier else "ebarrier"
     else:
         result.update(max_m_align=min(m & -m, 2 * bm), flops=result["compute_ops"])
     if args.compile_only:
@@ -264,6 +266,11 @@ def main():
     )
     parser.add_argument("--dsl-matrix-store", action="store_true", help="use T.matrix_store for the INT8 output")
     parser.add_argument(
+        "--s-barrier",
+        action=argparse.BooleanOptionalAction,
+        help="use the single-producer INT8 CTA-barrier schedule (default for INT8)",
+    )
+    parser.add_argument(
         "--case",
         choices=("all", *CASES["fp16"], *CASES["int8"]),
         default="all",
@@ -273,8 +280,8 @@ def main():
     parser.add_argument("--num-persistent-blocks", type=int, help="override the INT8 persistent CTA count; default: 96")
     parser.add_argument(
         "--group-oc-tiles-on-die",
-        action="store_true",
-        help="group the OC tiles of each INT8 M tile under alternating two-die dispatch",
+        action=argparse.BooleanOptionalAction,
+        help="group the OC tiles of each INT8 M tile on one die (default for INT8)",
     )
     parser.add_argument(
         "--mode",
@@ -302,6 +309,10 @@ def main():
         parser.error("--num-persistent-blocks requires INT8 and a positive CTA count")
     if args.dsl_matrix_store and any(not CASES[args.dtype][case].get("requantize") for case in selected_cases):
         parser.error("--dsl-matrix-store requires a requantization case")
+    if args.s_barrier is not None and args.dtype != "int8":
+        parser.error("--s-barrier/--no-s-barrier requires INT8")
+    if args.s_barrier is None:
+        args.s_barrier = args.dtype == "int8"
     directory = Path(args.artifact_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     repo = Path(__file__).resolve().parents[2]
@@ -313,7 +324,7 @@ def main():
         return
     results = []
     for case in selected_cases:
-        name = _case_label(args.dtype, case, args.dsl_matrix_store)
+        name = _case_label(args.dtype, case, args.dsl_matrix_store, args.s_barrier)
         case_dir = directory / name
         case_dir.mkdir(exist_ok=True)
         if any(case_dir.glob("m5out/0/*/stats.txt")):
@@ -349,14 +360,16 @@ def main():
             command.append("--skip-check")
         if args.dsl_matrix_store:
             command.append("--dsl-matrix-store")
+        if args.dtype == "int8":
+            command.append("--s-barrier" if args.s_barrier else "--no-s-barrier")
         if args.compile_only:
             command.append("--compile-only")
         if args.batch is not None:
             command.extend(["--batch", str(args.batch)])
         if args.num_persistent_blocks is not None:
             command.extend(["--num-persistent-blocks", str(args.num_persistent_blocks)])
-        if args.group_oc_tiles_on_die:
-            command.append("--group-oc-tiles-on-die")
+        if args.group_oc_tiles_on_die is not None:
+            command.append("--group-oc-tiles-on-die" if args.group_oc_tiles_on_die else "--no-group-oc-tiles-on-die")
         subprocess.run(command, cwd=case_dir, env=env, check=True)
         result_path = case_dir / "result.json"
         result = json.loads(result_path.read_text())

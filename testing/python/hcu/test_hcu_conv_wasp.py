@@ -167,6 +167,14 @@ def test_int8_api_cache_keys_and_default_grid(fake_compiler, monkeypatch):
         assert len(calls) == 1
         assert calls[0][0] == shape
         assert calls[0][1]["num_persistent_blocks"] == 48
+        assert calls[0][1]["use_s_barrier"] is True
+        assert get_kernel(*shape, use_s_barrier=True) is kernel
+        assert get_kernel(*shape, use_s_barrier=False) is not kernel
+        assert calls[-1][1]["use_s_barrier"] is False
+        assert calls[0][1]["group_oc_tiles_on_die"] is True
+        assert get_kernel(*shape, group_oc_tiles_on_die=True) is kernel
+        assert get_kernel(*shape, group_oc_tiles_on_die=False) is not kernel
+        assert calls[-1][1]["group_oc_tiles_on_die"] is False
         assert get_kernel(*shape, device=1) is not kernel
         assert get_kernel(*shape, block_N=128) is not kernel
         assert get_kernel(128, *shape[1:]) is not kernel

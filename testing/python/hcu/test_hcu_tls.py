@@ -1385,6 +1385,7 @@ def test_tls_b8_fused_conv_bias_relu(batch, filter_size, channels, block_k, feat
         pytest.param(4, 3, 96, 128, 128, 48, False, id="tls-inline-3x3"),
         pytest.param(5, 1, 128, 128, 128, 1, False, id="inline-m-tail"),
         pytest.param(4, 1, 128, 135, 128, 1, False, id="inline-oc-tail"),
+        pytest.param(5, 1, 160, 135, 128, 1, False, id="mls-input-ic-tail"),
         (5, 1, 128, 273, 256, 1, False),
         (1, 3, 64, 135, 128, 1, False),
         (8, 3, 128, 384, 128, 2, False),

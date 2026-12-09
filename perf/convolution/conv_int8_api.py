@@ -6,7 +6,7 @@ from functools import lru_cache
 
 import torch
 
-from perf.convolution.conv_int8 import _int8_geometry, conv_int8_bias_relu
+from perf.convolution.conv_int8 import _MLS_B8_BYPASS_ALIGNMENT, _int8_geometry, conv_int8_bias_relu
 from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
 
@@ -35,7 +35,9 @@ def get_conv_int8_kernel(
     k_stagger_groups: int = 0,
     requantize: bool = False,
     use_dsl_matrix_store: bool = False,
-    group_oc_tiles_on_die: bool = False,
+    group_oc_tiles_on_die: bool = True,
+    use_s_barrier: bool = True,
+    use_matrix_load_input: bool | None = None,
     device: torch.device | str | int | None = None,
 ):
     """Return a compiled kernel specialized to the static NHWC shape and device.
@@ -47,9 +49,14 @@ def get_conv_int8_kernel(
     the T.matrix_store epilogue for INT8 output. The grid
     defaults to one persistent CTA per device CU, capped by the output
     tile count. The cache retains kernels and scalar configuration only.
-    Use group_oc_tiles_on_die for a two-die launch that alternates raw CTA IDs.
-    It applies with multiple OC tiles when the grid is divisible by twice
-    the number of OC tiles.
+    OC tiles of the same M tile are grouped by default for a two-die launch
+    that alternates raw CTA IDs. This applies with multiple OC tiles when
+    the grid is divisible by twice the number of OC tiles.
+    The default uses a single producer and CTA barriers. Set
+    use_s_barrier=False to select the ebarrier schedule.
+    For 1x1 with stride 1, padding 0 and a 16-byte-aligned row stride, the input
+    defaults to MLS with L1 bypass, including a partial K tile. The input
+    pointer must also be 16-byte aligned. Set use_matrix_load_input=False for TLS.
     """
     padding, _, _ = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
     device_index, props, _ = _resolve_hcu_device(device)
@@ -71,6 +78,8 @@ def get_conv_int8_kernel(
         requantize=requantize,
         use_dsl_matrix_store=use_dsl_matrix_store,
         group_oc_tiles_on_die=group_oc_tiles_on_die,
+        use_s_barrier=use_s_barrier,
+        use_matrix_load_input=use_matrix_load_input,
     )
 
 
@@ -129,6 +138,10 @@ def conv2d_int8_bias_relu(
     if weight_scale.shape != (oc,) or bias.shape != (oc,):
         raise ValueError("weight_scale and bias must be length-OC tensors")
     padding, oh, ow = _int8_geometry(n, h, w, ic, oc, kh, stride, dilation, padding)
+    if input.data_ptr() % _MLS_B8_BYPASS_ALIGNMENT:
+        if kernel_options.get("use_matrix_load_input"):
+            raise ValueError("MLS input requires a 16-byte-aligned activation pointer")
+        kernel_options["use_matrix_load_input"] = False
     kernel = get_conv_int8_kernel(
         n,
         h,
