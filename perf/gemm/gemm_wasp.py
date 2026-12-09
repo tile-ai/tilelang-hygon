@@ -1015,8 +1015,7 @@ def gemm_wasp_mls_4p4c4c_persistent_s_barrier(
             else:
                 paired_tiles = (n_blocks // 2) * 2 * group_rows
                 unpaired = in_group >= paired_tiles
-                return (T.Select(unpaired, group_m + in_group - paired_tiles, pair_m),
-                        T.Select(unpaired, n_blocks - 1, pair_n))
+                return (T.Select(unpaired, group_m + in_group - paired_tiles, pair_m), T.Select(unpaired, n_blocks - 1, pair_n))
 
     @T.macro
     def warmup_a(A, block_id, block_count):
@@ -1228,7 +1227,9 @@ def gemm_wasp_mls_4p4c4c_persistent_s_barrier(
                     if has_first_pair:
                         produce_a_pair(A, A0_shared, A1_shared, by, block_iter, ping_slot, pong_slot, 0, True)
                     for k_pair in T.Serial(
-                        1, remaining_pair_end, annotations={"tl.hcu_loop_unroll_disable": True},
+                        1,
+                        remaining_pair_end,
+                        annotations={"tl.hcu_loop_unroll_disable": True},
                     ):
                         produce_a_pair(A, A0_shared, A1_shared, by, block_iter, ping_slot, pong_slot, k_pair, False)
 
@@ -1267,7 +1268,9 @@ def gemm_wasp_mls_4p4c4c_persistent_s_barrier(
                     if has_first_pair:
                         produce_b_pair(B, B_shared, bx, block_iter, ping_slot, pong_slot, 0, True)
                     for k_pair in T.Serial(
-                        1, remaining_pair_end, annotations={"tl.hcu_loop_unroll_disable": True},
+                        1,
+                        remaining_pair_end,
+                        annotations={"tl.hcu_loop_unroll_disable": True},
                     ):
                         produce_b_pair(B, B_shared, bx, block_iter, ping_slot, pong_slot, k_pair, False)
 
@@ -1669,9 +1672,7 @@ def main():
     parser.add_argument("--static-shape", action="store_true", help="use static dimensions instead of the default dynamic M/N/K")
     parser.add_argument("--matrix-store", action="store_true", help="use native B16 MatrixStore for the persistent variant")
     parser.add_argument("--num-persistent-blocks", type=int, default=48, help="maximum number of persistent CTAs")
-    parser.add_argument(
-        "--block-swizzle-group-m", type=int, default=1, help="number of M tiles in an N-paired swizzle group"
-    )
+    parser.add_argument("--block-swizzle-group-m", type=int, default=1, help="number of M tiles in an N-paired swizzle group")
     parser.add_argument("--no-page-warmup", action="store_true", help="disable the s_barrier variant's 2 MiB page probes")
     args = parser.parse_args()
     if args.matrix_store and args.variant in ("mls_4p4c4c", "all"):
