@@ -34,6 +34,8 @@ _MLS_B8_BYPASS_ALIGNMENT = 16
 INT8_STORE_SOURCE = r"""
 namespace int8_conv {
 
+using FloatPair = float __attribute__((ext_vector_type(2)));
+
 TL_DEVICE int32_t requant_to_int(float rounded) {
   // Keep this conversion in a full VGPR. gfx946 PMD mis-simulates the
   // SDWA byte destination that the compiler can pick for an INT8 cast.
@@ -65,22 +67,32 @@ TL_DEVICE void dequant_store(const int32_t *src, const float *weight_scale,
   ::tl::static_for<0, AtomCols * 2, 1>{}([&](auto j) {
     scales[j.value] = activation_scale * weight_scale[j.value];
   });
-  // Use the shared B16 matrix-store writer after FP32 dequantization and ReLU.
+  FloatPair values;
   conv_wasp::pack_store_converted<BlockM, BlockN, 2, CheckM, CheckN, true>(
       dst, stride, rows, m_base, n_base, wave_base, [&](auto source, auto packed) {
         constexpr int atom = packed.value / AtomElements;
         constexpr int k = packed.value % AtomElements;
         constexpr int col = (atom % AtomCols) * 2 + k % 2;
-        float value = fmaf(static_cast<float>(src[source.value]),
-                           scales[col], bias[col]);
         if constexpr (HasResidual) {
-          const int m = m_base + wm * WaveM + (atom / AtomCols) * AtomRows + (k / 2) * 4 + (lane >> 4);
-          const int n = n_base + wn * WaveN + (atom % AtomCols) * 32 + (lane & 15) * 2 + (k % 2);
-          if ((!CheckM || m < rows) && (!CheckN || n < stride)) {
-            value += static_cast<float>(res[static_cast<int64_t>(m) * stride + n]);
+          if constexpr (k % 2 == 0) {
+            const int position = m_base + wm * WaveM + (atom / AtomCols) * AtomRows + (k / 2) * 4 + (lane >> 4);
+            const int channel = n_base + wn * WaveN + (atom % AtomCols) * 32 + (lane & 15) * 2;
+            FloatPair skip = {0.0f, 0.0f};
+            if ((!CheckM || position < rows) && (!CheckN || channel < stride)) {
+              const auto *ptr = res + static_cast<int64_t>(position) * stride + channel;
+              skip[0] = float(ptr[0]);
+              if (!CheckN || channel + 1 < stride) skip[1] = float(ptr[1]);
+            }
+            FloatPair accum = {float(src[source.value]), float(src[source.value + 4])};
+            FloatPair scale = {scales[col], scales[col + 1]};
+            FloatPair offsets = {bias[col], bias[col + 1]};
+            values = __builtin_elementwise_fma(accum, scale, offsets) + skip;
           }
+          return static_cast<::tl::half_t>(max(values[k % 2], 0.0f));
+        } else {
+          float value = fmaf(static_cast<float>(src[source.value]), scales[col], bias[col]);
+          return static_cast<::tl::half_t>(max(value, 0.0f));
         }
-        return static_cast<::tl::half_t>(max(value, 0.0f));
       });
 }
 
@@ -134,7 +146,9 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
   ::tl::static_for<0, AtomCols * 4, 1>{}([&](auto j) {
     scales[j.value] = activation_scale * weight_scale[j.value];
   });
-  ::tl::static_for<0, (WaveM / AtomRows) * AtomCols, 1>{}([&](auto atom) {
+  constexpr int Atoms = (WaveM / AtomRows) * AtomCols;
+  uint32_t next_rows[RowsPerLane];
+  ::tl::static_for<0, Atoms, 1>{}([&](auto atom) {
     constexpr int row_atom = atom.value / AtomCols;
     constexpr int col_atom = atom.value % AtomCols;
     const int m_atom = m_base + wm * WaveM + row_atom * AtomRows;
@@ -147,40 +161,81 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
         const int m_elem = m_row_base + lane_m;
         const int8_t *res_row_base =
             res + static_cast<int64_t>(m_row_base) * stride + n_atom;
-        packed[row.value] = static_cast<int32_t>(
-            load_residual_4b<CheckM, CheckN>(res_row_base, lane_off, m_elem,
-                                             n_lane, rows, stride));
+        if constexpr (HasResidualScale && atom.value > 0) {
+          packed[row.value] = static_cast<int32_t>(next_rows[row.value]);
+        } else {
+          packed[row.value] = static_cast<int32_t>(
+              load_residual_4b<CheckM, CheckN>(res_row_base, lane_off, m_elem,
+                                               n_lane, rows, stride));
+        }
       });
       __builtin_amdgcn_sched_barrier(0);
+      if constexpr (HasResidualScale && atom.value + 1 < Atoms) {
+        const int next_m = m_base + wm * WaveM + ((atom.value + 1) / AtomCols) * AtomRows;
+        const int next_n = n_base + wn * WaveN + ((atom.value + 1) % AtomCols) * 64;
+        ::tl::static_for<0, RowsPerLane, 1>{}([&](auto row) {
+          const int base = next_m + row.value * 4;
+          next_rows[row.value] = load_residual_4b<CheckM, CheckN>(
+              res + static_cast<int64_t>(base) * stride + next_n, lane_off,
+              base + lane_m, next_n + lane_n, rows, stride);
+        });
+        __builtin_amdgcn_sched_barrier(0);
+      }
     }
     ::tl::static_for<0, RowsPerLane, 1>{}([&](auto row) {
       const uint32_t res4 = HasResidual ? static_cast<uint32_t>(packed[row.value]) : 0u;
-      auto convert = [&](auto col) {
-        constexpr int source = ((row_atom * 2 + row.value / 4) * AtomCols + col_atom) * 16
-                               + col.value * 4 + row.value % 4;
-        constexpr int scale_col = col_atom * 4 + col.value;
-        float value = fmaf(static_cast<float>(src[source]),
-                           scales[scale_col], bias[scale_col]);
-        if constexpr (HasResidual) {
-          const int8_t res_i8 = static_cast<int8_t>((res4 >> (col.value * 8)) & 0xffu);
-          if constexpr (HasResidualScale) {
-            value = fmaf(static_cast<float>(res_i8), residual_scale, value);
-          } else {
+      if constexpr (HasResidual && HasResidualScale) {
+        auto convert_pair = [&](auto col) {
+          constexpr int source = ((row_atom * 2 + row.value / 4) * AtomCols + col_atom) * 16
+                                 + col.value * 4 + row.value % 4;
+          constexpr int scale_col = col_atom * 4 + col.value;
+          FloatPair value;
+          ::tl::static_for<0, 2, 1>{}([&](auto index) {
+            constexpr int channel = scale_col + index.value;
+            const int8_t skip = static_cast<int8_t>(res4 >> ((col.value + index.value) * 8));
+            float conv = fmaf(float(src[source + index.value * 4]), scales[channel], bias[channel]);
+            value[index.value] = fmaf(float(skip), residual_scale, conv);
+          });
+          FloatPair factors = {residual_scale, output_inv_scale};
+          asm("v_pk_mul_f32 %0, %1, %2 op_sel:[0,1]" : "=v"(value) : "v"(value), "s"(factors));
+          ::tl::static_for<0, 2, 1>{}([&](auto index) {
+            float clamped;
+            asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped) : "v"(value[index.value]), "s"(127.0f));
+            value[index.value] = nearbyintf(clamped);
+          });
+          return value;
+        };
+        FloatPair low = convert_pair(::tl::number<0>{});
+        FloatPair high = convert_pair(::tl::number<2>{});
+        unsigned bytes;
+        asm("v_cvt_pk_i8_f32 %0, %1, %2, 0" : "=v"(bytes)
+            : "v"(low[0]), "v"(low[1]));
+        asm("v_cvt_pk_i8_f32 %0, %1, %2, %3 op_sel:[0,0,0,1]" : "=v"(bytes)
+            : "v"(high[0]), "v"(high[1]), "v"(bytes));
+        packed[row.value] = bytes;
+      } else {
+        auto convert = [&](auto col) {
+          constexpr int source = ((row_atom * 2 + row.value / 4) * AtomCols + col_atom) * 16
+                                 + col.value * 4 + row.value % 4;
+          constexpr int scale_col = col_atom * 4 + col.value;
+          float value = fmaf(static_cast<float>(src[source]),
+                             scales[scale_col], bias[scale_col]);
+          if constexpr (HasResidual) {
+            const int8_t res_i8 = static_cast<int8_t>((res4 >> (col.value * 8)) & 0xffu);
             value += static_cast<float>(res_i8);
           }
-        }
-        float clamped;
-        asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped)
-            : "v"(value * output_inv_scale), "s"(127.0f));
-        // The packed conversion truncates, so round before packing.
-        return nearbyintf(clamped);
-      };
-      unsigned bytes;
-      asm("v_cvt_pk_i8_f32 %0, %1, %2, 0" : "=v"(bytes)
-          : "v"(convert(::tl::number<0>{})), "v"(convert(::tl::number<1>{})));
-      asm("v_cvt_pk_i8_f32 %0, %1, %2, %3 op_sel:[0,0,0,1]" : "=v"(bytes)
-          : "v"(convert(::tl::number<2>{})), "v"(convert(::tl::number<3>{})), "v"(bytes));
-      packed[row.value] = bytes;
+          float clamped;
+          asm("v_med3_f32 %0, %1, 0, %2" : "=v"(clamped)
+              : "v"(value * output_inv_scale), "s"(127.0f));
+          return nearbyintf(clamped);
+        };
+        unsigned bytes;
+        asm("v_cvt_pk_i8_f32 %0, %1, %2, 0" : "=v"(bytes)
+            : "v"(convert(::tl::number<0>{})), "v"(convert(::tl::number<1>{})));
+        asm("v_cvt_pk_i8_f32 %0, %1, %2, %3 op_sel:[0,0,0,1]" : "=v"(bytes)
+            : "v"(convert(::tl::number<2>{})), "v"(convert(::tl::number<3>{})), "v"(bytes));
+        packed[row.value] = bytes;
+      }
     });
     if constexpr (WaveM == 16) {
       const int n = n_atom + lane_n;
