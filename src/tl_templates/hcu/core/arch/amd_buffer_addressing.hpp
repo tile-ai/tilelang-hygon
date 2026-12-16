@@ -2132,19 +2132,13 @@ TL_DEVICE void hcu_buffer_store_impl(const thread_buffer<T, N> src_thread_data,
         }
         else if constexpr(N == 8)
         {
-            llvm_amdgcn_raw_buffer_store_i16x4(
-                src_thread_data.template get_as<int16x4_t>()[number<0>{}],
-                dst_wave_buffer_resource,
-                dst_thread_addr_offset,
-                dst_wave_addr_offset,
-                static_cast<index_t>(coherence));
-
-            llvm_amdgcn_raw_buffer_store_i16x4(
-                src_thread_data.template get_as<int16x4_t>()[number<1>{}],
-                dst_wave_buffer_resource,
-                dst_thread_addr_offset,
-                dst_wave_addr_offset + 4 * sizeof(bf16_t),
-                static_cast<index_t>(coherence));
+            // Keep the 16B (dwordx4) granularity used by the fp16 path: two
+            // 8B stores to peer memory cost far more than one 16B store.
+            llvm_amdgcn_raw_buffer_store_i32x4(bit_cast<int32x4_t>(src_thread_data),
+                                               dst_wave_buffer_resource,
+                                               dst_thread_addr_offset,
+                                               dst_wave_addr_offset,
+                                               static_cast<index_t>(coherence));
         }
     }
     else if constexpr(std::is_same<T, uint16_t>::value)
@@ -2175,19 +2169,12 @@ TL_DEVICE void hcu_buffer_store_impl(const thread_buffer<T, N> src_thread_data,
         }
         else if constexpr(N == 8)
         {
-            llvm_amdgcn_raw_buffer_store_ui16x4(
-                src_thread_data.template get_as<uint16x4_t>()[number<0>{}],
-                dst_wave_buffer_resource,
-                dst_thread_addr_offset,
-                dst_wave_addr_offset,
-                static_cast<index_t>(coherence));
-
-            llvm_amdgcn_raw_buffer_store_ui16x4(
-                src_thread_data.template get_as<uint16x4_t>()[number<1>{}],
-                dst_wave_buffer_resource,
-                dst_thread_addr_offset,
-                dst_wave_addr_offset + 4 * sizeof(uint16_t),
-                static_cast<index_t>(coherence));
+            // One 16B store instead of two 8B stores (see the bf16 branch).
+            llvm_amdgcn_raw_buffer_store_i32x4(bit_cast<int32x4_t>(src_thread_data),
+                                               dst_wave_buffer_resource,
+                                               dst_thread_addr_offset,
+                                               dst_wave_addr_offset,
+                                               static_cast<index_t>(coherence));
         }
     }
     else
