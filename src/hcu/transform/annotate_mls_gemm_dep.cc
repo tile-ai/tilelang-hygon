@@ -2358,7 +2358,7 @@ private:
         if (!last || !last->call)
           break;
         auto producer = last->call;
-        if (producer->op.same_as(Gemm::Get())) {
+        if (IsGemmTileOpCall(producer)) {
           auto gemm = Downcast<Gemm>(ParseOperator(GetRef<Call>(producer)));
           auto meta =
               BuildConsumerMeta({gemm, gemm->b_, GetRef<Call>(producer)});

@@ -8,6 +8,7 @@
  */
 
 #include "arith/ir_mutator_with_analyzer.h"
+#include "hcu/op/builtin.h"
 #include "hcu/op/copy_scale.h"
 #include "hcu/op/ds_read_format.h"
 #include "hcu/op/gemm_partition.h"
@@ -34,6 +35,8 @@ namespace tl {
 using namespace tirx;
 
 namespace {
+
+constexpr int kWaveSize = 64;
 
 // Run before dependency matching, while the analyzer can see the original
 // thread predicates. A copy's execution domain must never stand in for the
@@ -75,7 +78,8 @@ private:
     Range bounds = ComputeThreadBounds(thread_, *analyzer_);
     const int64_t *min = as_const_int(bounds->min);
     const int64_t *extent = as_const_int(bounds->extent);
-    ICHECK(min && extent && *extent > 0 && *min % 64 == 0 && *extent % 64 == 0)
+    ICHECK(min && extent && *extent > 0 && *min % kWaveSize == 0 &&
+           *extent % kWaveSize == 0)
         << "Scale tileops require a contiguous, wave-aligned thread domain";
     auto ann = call->annotations;
     ann.Set(attr::kScaleThreadMin, bounds->min);
@@ -353,6 +357,7 @@ public:
   std::vector<CopyScaleSite> copy_sites;
   std::vector<GemmSite> gemm_sites;
   int thread_x_extent{-1};
+  bool linear_thread_x{true};
 
 private:
   void VisitStmt_(const AttrStmtNode *op) final {
@@ -362,6 +367,10 @@ private:
           if (const int64_t *ext = as_const_int(op->value)) {
             thread_x_extent = static_cast<int>(*ext);
           }
+        } else if (iv->thread_tag == "threadIdx.y" ||
+                   iv->thread_tag == "threadIdx.z") {
+          const auto *extent = as_const_int(op->value);
+          linear_thread_x &= extent && *extent == 1;
         }
       }
     }
@@ -401,12 +410,15 @@ public:
       const std::unordered_map<Buffer, std::pair<int, int>, ObjectPtrHash,
                                ObjectPtrEqual> &buf_partition_mins,
       const std::unordered_map<const CallNode *, std::pair<int, int>>
-          &gemm_partition_mins)
+          &gemm_partition_mins,
+      bool has_linear_wdra_waves)
       : meta_map_(meta_map), row_base_vars_(row_base_vars),
         buf_partition_mins_(buf_partition_mins),
-        gemm_partition_mins_(gemm_partition_mins) {}
+        gemm_partition_mins_(gemm_partition_mins),
+        has_linear_wdra_waves_(has_linear_wdra_waves) {}
 
-  static PrimFunc Substitute(PrimFunc f) {
+  static PrimFunc Substitute(PrimFunc f,
+                             const tvm::transform::PassContext &ctx) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     if (!target.defined() || !TargetIsHCU(target.value())) {
       return f;
@@ -531,8 +543,12 @@ public:
       row_base_vars.emplace(buf, MakeScaleRowBaseVar(buf));
     }
 
-    AnnotateScaleGemmDepMutator mutator(
-        meta_map, row_base_vars, buf_partition_mins, gemm_partition_mins);
+    const bool has_linear_wdra_waves =
+        collector.linear_thread_x && TargetSupportsHcuWdra(target.value()) &&
+        ctx->GetConfig<Bool>(kEnableHcuWdra, Bool(false)).value();
+    AnnotateScaleGemmDepMutator mutator(meta_map, row_base_vars,
+                                        buf_partition_mins, gemm_partition_mins,
+                                        has_linear_wdra_waves);
     PrimFuncNode *fn = f.CopyOnWrite();
     fn->body = mutator(f->body);
     return f;
@@ -561,6 +577,19 @@ private:
             min_n = mins_it->second.second;
           }
           auto annotations = call->annotations;
+          // Independent producers can reuse WDRA's scalar wave ID for scale
+          // offsets. Keep logical addressing for copies in the GEMM group.
+          if (has_linear_wdra_waves_) {
+            const int copy_min =
+                GetIntAnn(annotations, attr::kScaleThreadMin).value();
+            const int copy_threads =
+                GetIntAnn(annotations, attr::kScaleThreads).value();
+            if (copy_threads > kWaveSize &&
+                (copy_min + copy_threads <= meta.gemm_thread_min ||
+                 meta.gemm_thread_min + meta.gemm_threads <= copy_min)) {
+              annotations.Set(attr::kScaleHardwareWaveId, Integer(1));
+            }
+          }
           annotations.Set(attr::kScaleGemmThreads, Integer(meta.gemm_threads));
           annotations.Set(
               attr::kScaleResident,
@@ -696,14 +725,14 @@ private:
       buf_partition_mins_;
   std::unordered_map<const CallNode *, std::pair<int, int>>
       gemm_partition_mins_;
+  bool has_linear_wdra_waves_;
 };
 
 tvm::transform::Pass AnnotateScaleGemmDep() {
   using namespace tirx::transform;
   auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
     (void)m;
-    (void)ctx;
-    return AnnotateScaleGemmDepMutator::Substitute(std::move(f));
+    return AnnotateScaleGemmDepMutator::Substitute(std::move(f), ctx);
   };
   return CreatePrimFuncPass(pass_func, 0, "tl.AnnotateScaleGemmDep", {});
 }

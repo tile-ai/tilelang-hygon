@@ -18,6 +18,8 @@ static constexpr const char *kScaleThreadMin = "tl.hcu.scale_thread_min";
 static constexpr const char *kScaleThreads = "tl.hcu.scale_threads";
 static constexpr const char *kScalePartitioned = "tl.hcu.scale_partitioned";
 static constexpr const char *kScaleGemmThreads = "tl.hcu.scale_gemm_threads";
+// Use WDRA's hardware wave ID for independent scale producers.
+static constexpr const char *kScaleHardwareWaveId = "tl.hcu.scale_hw_wave_id";
 static constexpr const char *kScaleResident = "tl.hcu.scale_resident";
 static constexpr const char *kScaleGemmDep = "tl.hcu.scale_gemm_dep";
 static constexpr const char *kScaleRowBase = "tl.hcu.scale_row_base";

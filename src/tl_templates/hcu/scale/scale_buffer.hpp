@@ -642,19 +642,20 @@ TL_DEVICE void ds_scale_copy(const void *lds_scale, int dst_row_base,
   }
 }
 
-template <int RealABType, typename AVec, typename BVec, typename CVec>
+template <int RealABType, bool Lit, bool Lts, typename AVec, typename BVec,
+          typename CVec>
 TL_DEVICE CVec mmac_scale_f8f6f4(AVec a, BVec b, CVec c, int off_a, int off_b) {
   static_assert(RealABType >= 0 && RealABType < 25,
                 "f8f6f4 RealABType must be in [0, 24]");
   return __builtin_hcu_mmac_scale_f32_16x16x32_f8f6f4_lit_lts(
-      a, b, c, RealABType, /*lit=*/true, /*lts=*/false, off_a, off_b);
+      a, b, c, RealABType, Lit, Lts, off_a, off_b);
 }
 
 template <int WarpRows, int WarpCols, int NumKAtoms, int GranularityM,
           int GranularityK_A, int GranularityN, int GranularityK_B,
           int ScaleShapeKA, int ScaleShapeKB, int KPack, int MmacK,
           int RealABType, typename RowLayoutA, typename RowLayoutB,
-          bool ClearAccum = false>
+          bool ClearAccum = false, bool Lit = true, bool Lts = false>
 TL_DEVICE void mmac_scale_fp4_body(const void *a, const void *b, float *c,
                                    int m0_wave_base) {
   constexpr int MMAC_MN = 16;
@@ -787,10 +788,9 @@ TL_DEVICE void mmac_scale_fp4_body(const void *a, const void *b, float *c,
                             "mmac_k=64 scale offsets must be 2-row aligned");
               c_v[ii * WarpCols + jj] =
                   __builtin_hcu_mmac_scale_f32_16x16x64_fp4_lit_lts(
-                      a_vec, b_vec, accumulator, /*lit=*/true,
-                      /*lts=*/false, off_a, off_b);
+                      a_vec, b_vec, accumulator, Lit, Lts, off_a, off_b);
             } else {
-              c_v[ii * WarpCols + jj] = mmac_scale_f8f6f4<RealABType>(
+              c_v[ii * WarpCols + jj] = mmac_scale_f8f6f4<RealABType, Lit, Lts>(
                   a_vec, b_vec, accumulator, off_a, off_b);
             }
           };

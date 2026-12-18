@@ -25,6 +25,7 @@ public:
   Array<Range> src_ranges;
   Array<Range> dst_ranges;
   int op_ctrl_{0};
+  bool use_hardware_wave_id_{false};
   // Optional logical descriptor over the physical LDS buffer.
   bool has_scale_view_{false};
   int scale_format_{0};
@@ -66,6 +67,7 @@ public:
         .def_ro("src_ranges", &CopyScaleNode::src_ranges)
         .def_ro("dst_ranges", &CopyScaleNode::dst_ranges)
         .def_ro("op_ctrl_", &CopyScaleNode::op_ctrl_)
+        .def_ro("use_hardware_wave_id_", &CopyScaleNode::use_hardware_wave_id_)
         .def_ro("has_scale_view_", &CopyScaleNode::has_scale_view_)
         .def_ro("scale_format_", &CopyScaleNode::scale_format_)
         .def_ro("granularity_mn_", &CopyScaleNode::granularity_mn_)

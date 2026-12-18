@@ -2082,7 +2082,7 @@ def test_gemm_blockscaled_clear_accum(clear_accum_mode, k_pack, gran_k, use_mls,
     calls = [line for line in kernel.get_kernel_source().splitlines() if "mmac_scale_fp4_body<" in line]
     assert calls
     specialization = "true" if clear_accum_mode == "always" else "false"
-    assert all(f", {specialization}>(" in line for line in calls)
+    assert all(f", {specialization}, true, false>(" in line for line in calls)
     al, bl, a, b = _make_fp4_inputs(m, n, k, device="cpu")
     if f8:
         a = _fp4_e2m1fn_decode(al).to(torch.float8_e4m3fn)
