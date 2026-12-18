@@ -10,6 +10,7 @@ python -m perf.convolution.bench_conv_wasp --dtype int8 --case 1x1-requant
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,15 +52,27 @@ FP16_TUNING = dict(
     matrix_store_batch_atoms=2,
     dynamic_nhw=False,
 )
-INT8_TUNING = dict(**COMMON_TUNING, block_K=128, num_persistent_blocks=96)
+INT8_TUNING = dict(**COMMON_TUNING, block_K=128, num_persistent_blocks=96, group_oc_tiles_on_die=True)
 MMAC_K = {"fp16": 16, "int8": 32}
 
 
-def _case_label(dtype, case, dsl_matrix_store):
+def _case_label(
+    dtype, case, dsl_matrix_store, use_s_barrier, residual=False, tail_balance=False,
+    tail_balance_m=128, block_k=None, residual_scale=None, group_tail_oc_tiles_on_die=None,
+):
     if dtype == "fp16":
         return case
+    res = "-residual" if residual else ""
     store = "-dsl" if dsl_matrix_store else ""
-    return f"int8-{case}{store}"
+    sync = "-s-barrier" if use_s_barrier else ""
+    tail = "-tail-balance" if tail_balance else ""
+    if tail_balance and tail_balance_m != 128:
+        tail += f"-m{tail_balance_m}"
+    if group_tail_oc_tiles_on_die is not None:
+        tail += "-tail-oc-grouped" if group_tail_oc_tiles_on_die else "-tail-oc-raw"
+    bk = f"-bk{block_k}" if block_k not in (None, 128) else ""
+    scale = f"-rs{residual_scale}" if residual_scale is not None else ""
+    return f"int8-{case}{res}{store}{sync}{tail}{bk}{scale}"
 
 
 def _select_cases(dtype, case, output_dtype):
@@ -84,6 +97,15 @@ def _select_cases(dtype, case, output_dtype):
     return (f"{case}-{epilogue}",)
 
 
+def _output_tile_distribution(grid_size, tiles_per_cta, extra_tiles, tile_units):
+    distribution = {}
+    if extra_tiles < grid_size:
+        distribution[tiles_per_cta * tile_units] = grid_size - extra_tiles
+    if extra_tiles:
+        distribution[tiles_per_cta * tile_units + 1] = extra_tiles
+    return distribution
+
+
 def run_case(args, directory):
     # Import after the child process has entered its own artifact directory:
     # PMD reads its configuration during torch/runtime initialization.
@@ -94,13 +116,29 @@ def run_case(args, directory):
     is_int8 = args.dtype == "int8"
     config = CASES[args.dtype][args.case]
     requantize = config.get("requantize", False)
-    label = _case_label(args.dtype, args.case, args.dsl_matrix_store)
+    group_tail_oc_tiles_on_die = getattr(args, "group_tail_oc_tiles_on_die", None)
+    label = _case_label(
+        args.dtype, args.case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
+        args.tail_balance_m, args.block_k, args.residual_scale, group_tail_oc_tiles_on_die,
+    )
     if is_int8:
         from perf.convolution.conv_int8_api import get_conv_int8_kernel as get_kernel
+        from perf.convolution.conv_int8 import _int8_tail_balance_count
 
-        options = {**INT8_TUNING, **config}
-        if args.group_oc_tiles_on_die:
-            options["group_oc_tiles_on_die"] = True
+        options = {**INT8_TUNING, **config, "use_s_barrier": args.s_barrier}
+        if args.block_k is not None:
+            options["block_K"] = args.block_k
+        if args.residual:
+            options["has_residual"] = True
+        if args.residual_scale is not None:
+            options["has_residual_scale"] = True
+        if args.tail_balance:
+            options["use_tail_balance"] = True
+            options["tail_balance_m"] = args.tail_balance_m
+        if args.group_oc_tiles_on_die is not None:
+            options["group_oc_tiles_on_die"] = args.group_oc_tiles_on_die
+        if group_tail_oc_tiles_on_die is not None:
+            options["group_tail_oc_tiles_on_die"] = group_tail_oc_tiles_on_die
         if args.dsl_matrix_store:
             options["use_dsl_matrix_store"] = True
         if args.batch is not None:
@@ -125,9 +163,16 @@ def run_case(args, directory):
     output_tiles = ((m + bm - 1) // bm) * ((oc + bn - 1) // bn)
     grid_size = min(options["num_persistent_blocks"], output_tiles)
     tiles_per_cta, extra_tiles = divmod(output_tiles, grid_size)
-    tile_distribution = {tiles_per_cta: grid_size - extra_tiles}
-    if extra_tiles:
-        tile_distribution[tiles_per_cta + 1] = extra_tiles
+    tile_units = 1
+    if is_int8:
+        balanced_tiles = _int8_tail_balance_count(
+            m, oc, bm, bn, grid_size, args.tail_balance, args.s_barrier, args.dsl_matrix_store, tail_m=args.tail_balance_m,
+        )
+        if balanced_tiles:
+            extra_tiles = balanced_tiles
+            output_tiles = tiles_per_cta * grid_size + extra_tiles
+            tile_units = (bm // args.tail_balance_m) * (bn // 128)
+    tile_distribution = _output_tile_distribution(grid_size, tiles_per_cta, extra_tiles, tile_units)
     result = dict(
         case=args.case.split("-", 1)[0],
         benchmark_case=args.case,
@@ -139,12 +184,19 @@ def run_case(args, directory):
         output_tiles=output_tiles,
         tiles_per_cta=tiles_per_cta if not extra_tiles else None,
         output_tiles_by_cta_distribution=tile_distribution,
+        mmac_tile_units=tile_units,
         compute_ops=2 * m * oc * k,
         compile_seconds=compile_seconds,
         correctness="not_run",
     )
     if is_int8:
         result["epilogue"] = "requant" if requantize else "dequant"
+        result["has_residual"] = bool(args.residual)
+        result["residual_scale"] = args.residual_scale
+        result["use_tail_balance"] = args.tail_balance
+        result["tail_balance_m"] = args.tail_balance_m if args.tail_balance else None
+        result["tail_balance_applied"] = tile_units > 1
+        result["pipeline"] = "s-barrier" if args.s_barrier else "ebarrier"
     else:
         result.update(max_m_align=min(m & -m, 2 * bm), flops=result["compute_ops"])
     if args.compile_only:
@@ -165,6 +217,15 @@ def run_case(args, directory):
             output_inv_scale = torch.tensor([8.0], dtype=torch.float32)
             inputs += (output_inv_scale,)
             result["output_inv_scale"] = output_inv_scale.item()
+        if args.residual:
+            if requantize:
+                residual = torch.randint(-16, 16, (m, oc), generator=generator, dtype=torch.int8)
+                if args.residual_scale is not None:
+                    residual_scale = torch.tensor([args.residual_scale], dtype=torch.float32)
+                    inputs += (residual_scale,)
+            else:
+                residual = (torch.randint(-8, 8, (m, oc), generator=generator).float() / 4).half()
+            inputs += (residual,)
     if not args.skip_check:
         expected = torch.nn.functional.conv2d(
             data.permute(0, 3, 1, 2).float(),
@@ -174,7 +235,14 @@ def run_case(args, directory):
             dilation=dilation,
         ).permute(0, 2, 3, 1)
         if is_int8:
-            expected = torch.relu(expected * (activation_scale * weight_scale) + bias)
+            expected = expected * (activation_scale * weight_scale) + bias
+            if args.residual:
+                residual_value = residual.view(n, oh, ow, oc).float()
+                if args.residual_scale is not None:
+                    expected = torch.addcmul(expected, residual_value, residual_scale)
+                else:
+                    expected = expected + residual_value
+            expected = torch.relu(expected)
         if requantize:
             expected = (expected * output_inv_scale).round().clamp_(0, 127).to(torch.int8)
         else:
@@ -219,7 +287,13 @@ def add_model_metrics(directory, result):
         raise RuntimeError(f"PMD completed {sum(cu_workgroups.values())} workgroups, expected {grid_size}")
     options = result["options"]
     mmac_k = MMAC_K[result["dtype"]]
-    mmacs_per_tile = options["block_M"] * options["block_N"] * result["gemm_mnk"][2] // (16 * 16 * mmac_k)
+    issued_k = result["gemm_mnk"][2]
+    if result["dtype"] == "int8":
+        block_k = options["block_K"]
+        channels = options["IC"]
+        issued_k = options["kernel_size"] ** 2 * ((channels + block_k - 1) // block_k) * block_k
+    mmacs_per_tile = options["block_M"] * options["block_N"] * issued_k // (16 * 16 * mmac_k)
+    mmacs_per_tile //= result.get("mmac_tile_units", 1)
     # The PMD benchmark configuration uses four SIMDs and eight cycles per MMAC.
     peak_ops_per_cu_cycle = 4 * (2 * 16 * 16 * mmac_k) // 8
     tile_counts = Counter()
@@ -263,6 +337,18 @@ def main():
         help="select the INT8 output for legacy shape names or all (default fp16)",
     )
     parser.add_argument("--dsl-matrix-store", action="store_true", help="use T.matrix_store for the INT8 output")
+    parser.add_argument("--residual", action="store_true", help="fuse an elementwise residual add before ReLU (INT8 only)")
+    parser.add_argument("--residual-scale", type=float, help="per-tensor dequantization scale for an INT8 residual (default: unit scale)")
+    parser.add_argument("--tail-balance", action="store_true", help="split eligible INT8 tail waves into smaller output tiles")
+    parser.add_argument(
+        "--tail-balance-m", type=int, choices=(64, 128), default=128,
+        help="tail tile rows; 64 supports FP16 output or INT8 output with fused residual",
+    )
+    parser.add_argument(
+        "--s-barrier",
+        action=argparse.BooleanOptionalAction,
+        help="use the single-producer INT8 CTA-barrier schedule (default for INT8)",
+    )
     parser.add_argument(
         "--case",
         choices=("all", *CASES["fp16"], *CASES["int8"]),
@@ -270,11 +356,17 @@ def main():
         help="select a named case or use all to run both shapes for the selected output",
     )
     parser.add_argument("--batch", type=int, help="override the INT8 case batch size")
+    parser.add_argument("--block-k", type=int, choices=(64, 128), help="override the INT8 K tile size (default: 128)")
     parser.add_argument("--num-persistent-blocks", type=int, help="override the INT8 persistent CTA count; default: 96")
     parser.add_argument(
         "--group-oc-tiles-on-die",
-        action="store_true",
-        help="group the OC tiles of each INT8 M tile under alternating two-die dispatch",
+        action=argparse.BooleanOptionalAction,
+        help="group the OC tiles of each INT8 M tile on one die (default for INT8)",
+    )
+    parser.add_argument(
+        "--group-tail-oc-tiles-on-die",
+        action=argparse.BooleanOptionalAction,
+        help="override OC grouping for balanced INT8 tail tiles (default: follow the main grouping request)",
     )
     parser.add_argument(
         "--mode",
@@ -298,10 +390,33 @@ def main():
         parser.error(str(error))
     if args.batch is not None and (args.dtype != "int8" or args.batch <= 0):
         parser.error("--batch requires INT8 and a positive batch size")
+    if args.block_k is not None and args.dtype != "int8":
+        parser.error("--block-k requires INT8")
     if args.num_persistent_blocks is not None and (args.dtype != "int8" or args.num_persistent_blocks <= 0):
         parser.error("--num-persistent-blocks requires INT8 and a positive CTA count")
     if args.dsl_matrix_store and any(not CASES[args.dtype][case].get("requantize") for case in selected_cases):
         parser.error("--dsl-matrix-store requires a requantization case")
+    if args.residual and args.dtype != "int8":
+        parser.error("--residual requires INT8")
+    if args.residual_scale is not None and (
+        not args.residual or not math.isfinite(args.residual_scale) or args.residual_scale <= 0
+        or any(not CASES[args.dtype][case].get("requantize") for case in selected_cases)
+    ):
+        parser.error("--residual-scale requires --residual, INT8 output and a positive finite scale")
+    if args.tail_balance and args.dtype != "int8":
+        parser.error("--tail-balance requires INT8")
+    if args.group_tail_oc_tiles_on_die is not None and (args.dtype != "int8" or not args.tail_balance):
+        parser.error("--group-tail-oc-tiles-on-die/--no-group-tail-oc-tiles-on-die requires INT8 with --tail-balance")
+    if args.tail_balance_m == 64 and (
+        args.dtype != "int8" or not args.tail_balance or (
+            not args.residual and any(CASES[args.dtype][case].get("requantize") for case in selected_cases)
+        )
+    ):
+        parser.error("--tail-balance-m 64 requires INT8 convolution with --tail-balance and FP16 output or --residual with INT8 output")
+    if args.s_barrier is not None and args.dtype != "int8":
+        parser.error("--s-barrier/--no-s-barrier requires INT8")
+    if args.s_barrier is None:
+        args.s_barrier = args.dtype == "int8"
     directory = Path(args.artifact_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     repo = Path(__file__).resolve().parents[2]
@@ -313,7 +428,10 @@ def main():
         return
     results = []
     for case in selected_cases:
-        name = _case_label(args.dtype, case, args.dsl_matrix_store)
+        name = _case_label(
+            args.dtype, case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
+            args.tail_balance_m, args.block_k, args.residual_scale, args.group_tail_oc_tiles_on_die,
+        )
         case_dir = directory / name
         case_dir.mkdir(exist_ok=True)
         if any(case_dir.glob("m5out/0/*/stats.txt")):
@@ -349,14 +467,27 @@ def main():
             command.append("--skip-check")
         if args.dsl_matrix_store:
             command.append("--dsl-matrix-store")
+        if args.residual:
+            command.append("--residual")
+        if args.residual_scale is not None:
+            command.extend(["--residual-scale", str(args.residual_scale)])
+        if args.tail_balance:
+            command.append("--tail-balance")
+            command.extend(["--tail-balance-m", str(args.tail_balance_m)])
+        if args.dtype == "int8":
+            command.append("--s-barrier" if args.s_barrier else "--no-s-barrier")
         if args.compile_only:
             command.append("--compile-only")
         if args.batch is not None:
             command.extend(["--batch", str(args.batch)])
+        if args.block_k is not None:
+            command.extend(["--block-k", str(args.block_k)])
         if args.num_persistent_blocks is not None:
             command.extend(["--num-persistent-blocks", str(args.num_persistent_blocks)])
-        if args.group_oc_tiles_on_die:
-            command.append("--group-oc-tiles-on-die")
+        if args.group_oc_tiles_on_die is not None:
+            command.append("--group-oc-tiles-on-die" if args.group_oc_tiles_on_die else "--no-group-oc-tiles-on-die")
+        if args.group_tail_oc_tiles_on_die is not None:
+            command.append("--group-tail-oc-tiles-on-die" if args.group_tail_oc_tiles_on_die else "--no-group-tail-oc-tiles-on-die")
         subprocess.run(command, cwd=case_dir, env=env, check=True)
         result_path = case_dir / "result.json"
         result = json.loads(result_path.read_text())

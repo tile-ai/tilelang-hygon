@@ -167,6 +167,22 @@ def test_int8_api_cache_keys_and_default_grid(fake_compiler, monkeypatch):
         assert len(calls) == 1
         assert calls[0][0] == shape
         assert calls[0][1]["num_persistent_blocks"] == 48
+        assert calls[0][1]["use_s_barrier"] is True
+        assert get_kernel(*shape, use_s_barrier=True) is kernel
+        assert get_kernel(*shape, use_s_barrier=False) is not kernel
+        assert calls[-1][1]["use_s_barrier"] is False
+        assert calls[0][1]["group_oc_tiles_on_die"] is True
+        assert get_kernel(*shape, group_oc_tiles_on_die=True) is kernel
+        assert get_kernel(*shape, group_oc_tiles_on_die=False) is not kernel
+        assert calls[-1][1]["group_oc_tiles_on_die"] is False
+        default_tail = get_kernel(*shape, use_tail_balance=True)
+        assert get_kernel(*shape, use_tail_balance=True, group_tail_oc_tiles_on_die=None) is default_tail
+        grouped_tail = get_kernel(*shape, use_tail_balance=True, group_tail_oc_tiles_on_die=True)
+        assert grouped_tail is not default_tail
+        assert calls[-1][1]["group_tail_oc_tiles_on_die"] is True
+        raw_tail = get_kernel(*shape, use_tail_balance=True, group_tail_oc_tiles_on_die=False)
+        assert raw_tail is not default_tail and raw_tail is not grouped_tail
+        assert calls[-1][1]["group_tail_oc_tiles_on_die"] is False
         assert get_kernel(*shape, device=1) is not kernel
         assert get_kernel(*shape, block_N=128) is not kernel
         assert get_kernel(128, *shape[1:]) is not kernel
@@ -243,4 +259,374 @@ def test_staggered_api_persistent_tail(ic, kh, dynamic):
         dynamic_nhw=dynamic,
     )
     assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+# INT8 fused residual
+
+
+def test_int8_api_residual_cache_keys(fake_compiler, monkeypatch):
+    from perf.convolution import conv_int8_api
+
+    calls = []
+
+    def compile_kernel(*shape, **options):
+        calls.append((shape, options))
+        return object()
+
+    conv_int8_api._cached_kernel.cache_clear()
+    monkeypatch.setattr(conv_int8_api, "conv_int8_bias_relu", compile_kernel)
+    shape = (1, 16, 16, 128, 256)
+    try:
+        k_base = conv_int8_api.get_conv_int8_kernel(*shape)
+        assert conv_int8_api.get_conv_int8_kernel(*shape, has_residual=False) is k_base
+        k_res = conv_int8_api.get_conv_int8_kernel(*shape, has_residual=True)
+        assert k_res is not k_base
+        assert conv_int8_api.get_conv_int8_kernel(*shape, has_residual=True) is k_res
+        k_tail = conv_int8_api.get_conv_int8_kernel(*shape, has_residual=True, use_tail_balance=True)
+        assert k_tail is not k_res
+        assert conv_int8_api.get_conv_int8_kernel(*shape, has_residual=True, use_tail_balance=True) is k_tail
+        k_small = conv_int8_api.get_conv_int8_kernel(
+            *shape, requantize=True, has_residual=True, use_tail_balance=True, tail_balance_m=64,
+        )
+        assert k_small is not conv_int8_api.get_conv_int8_kernel(*shape, requantize=True, has_residual=True, use_tail_balance=True)
+        assert len(calls) == 5
+        assert calls[0][1]["has_residual"] is False
+        assert calls[1][1]["has_residual"] is True
+        assert calls[1][1]["use_tail_balance"] is False
+        assert calls[2][1]["use_tail_balance"] is True
+        assert calls[3][1]["tail_balance_m"] == 64
+        assert calls[4][1]["tail_balance_m"] == 128
+    finally:
+        conv_int8_api._cached_kernel.cache_clear()
+
+
+def test_int8_api_residual_validation():
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU hardware or model")
+    from perf.convolution import conv_int8_api
+
+    device = torch.device("cuda:0")
+    x = torch.zeros((1, 16, 16, 128), dtype=torch.int8, device=device)
+    w = torch.zeros((256, 1, 1, 128), dtype=torch.int8, device=device)
+    act_scale = torch.ones((1,), dtype=torch.float32, device=device)
+    w_scale = torch.ones((256,), dtype=torch.float32, device=device)
+    bias = torch.zeros((256,), dtype=torch.float32, device=device)
+    out_inv_scale = torch.ones((1,), dtype=torch.float32, device=device)
+
+    with pytest.raises(ValueError, match="dtype"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.int8, device=device)
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x,
+            w,
+            act_scale,
+            w_scale,
+            bias,
+            output_inv_scale=out_inv_scale,
+            residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16, device=device),
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x,
+            w,
+            act_scale,
+            w_scale,
+            bias,
+            residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16, device=device).transpose(1, 2),
+        )
+    with pytest.raises(ValueError, match="shape"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 128), dtype=torch.float16, device=device)
+        )
+    with pytest.raises(ValueError, match="same CUDA/HIP device"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16)
+        )
+    with pytest.raises(ValueError, match="residual_scale requires INT8 residual"):
+        conv_int8_api.conv2d_int8_bias_relu(x, w, act_scale, w_scale, bias, residual_scale=out_inv_scale)
+    with pytest.raises(ValueError, match="residual_scale requires INT8 residual"):
+        conv_int8_api.conv2d_int8_bias_relu(
+            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16, device=device),
+            residual_scale=out_inv_scale,
+        )
+    residual = torch.zeros((1, 16, 16, 256), dtype=torch.int8, device=device)
+    for scale, match in (
+        (torch.ones(2, device=device), "residual_scale must be a scalar"),
+        (torch.ones(1, dtype=torch.float16, device=device), "residual_scale.*dtype"),
+        (torch.ones(1), "same CUDA/HIP device"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            conv_int8_api.conv2d_int8_bias_relu(
+                x, w, act_scale, w_scale, bias, output_inv_scale=out_inv_scale, residual=residual, residual_scale=scale,
+            )
+
+
+@pytest.mark.parametrize(
+    "n,h,w,ic,oc,kh,requantize,use_dsl_store,res_2d",
+    [
+        (1, 16, 16, 128, 256, 1, False, False, False),
+        (1, 16, 16, 128, 256, 1, False, False, True),
+        (1, 16, 16, 128, 256, 1, True, False, False),
+        (1, 16, 16, 128, 256, 1, True, True, False),
+        (1, 9, 17, 128, 192, 3, False, False, False),
+        (1, 9, 17, 128, 192, 3, True, False, True),
+        (1, 9, 17, 128, 192, 3, True, True, False),
+    ],
+)
+def test_int8_conv_fused_residual(n, h, w, ic, oc, kh, requantize, use_dsl_store, res_2d):
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU hardware or model")
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch not in ("gfx946", "gfx948"):
+        pytest.skip("requires gfx946/gfx948")
+
+    from perf.convolution import conv_int8_api
+
+    gen = torch.Generator().manual_seed(2026 + kh + oc + int(requantize) + int(use_dsl_store))
+    x_cpu = torch.randint(-8, 8, (n, h, w, ic), generator=gen, dtype=torch.int8)
+    w_cpu = torch.randint(-8, 8, (oc, kh, kh, ic), generator=gen, dtype=torch.int8)
+    act_scale_cpu = torch.tensor([0.05], dtype=torch.float32)
+    w_scale_cpu = torch.linspace(0.01, 0.05, oc, dtype=torch.float32)
+    bias_cpu = torch.linspace(-0.5, 0.5, oc, dtype=torch.float32)
+    out_inv_scale_cpu = torch.tensor([2.0], dtype=torch.float32) if requantize else None
+
+    pad = kh // 2
+    acc = (
+        torch.nn.functional.conv2d(
+            x_cpu.permute(0, 3, 1, 2).float(),
+            w_cpu.permute(0, 3, 1, 2).float(),
+            padding=pad,
+        )
+        .permute(0, 2, 3, 1)
+        .contiguous()
+    )
+    _, oh, ow, _ = acc.shape
+
+    if requantize:
+        res_cpu = torch.randint(-16, 16, (n, oh, ow, oc), generator=gen, dtype=torch.int8)
+    else:
+        res_cpu = (torch.randn((n, oh, ow, oc), generator=gen, dtype=torch.float32) * 0.5).half()
+
+    expected = torch.relu(acc * (act_scale_cpu * w_scale_cpu) + bias_cpu + res_cpu.float())
+    if requantize:
+        expected = torch.round(torch.clamp(expected * out_inv_scale_cpu, 0.0, 127.0)).to(torch.int8)
+    else:
+        expected = expected.half()
+
+    res_gpu = res_cpu.view(n * oh * ow, oc).cuda() if res_2d else res_cpu.cuda()
+    actual = conv_int8_api.conv2d_int8_bias_relu(
+        x_cpu.cuda(),
+        w_cpu.cuda(),
+        act_scale_cpu.cuda(),
+        w_scale_cpu.cuda(),
+        bias_cpu.cuda(),
+        output_inv_scale=out_inv_scale_cpu.cuda() if requantize else None,
+        residual=res_gpu,
+        padding=pad,
+        num_persistent_blocks=1,
+        use_dsl_matrix_store=use_dsl_store,
+    )
+
+    assert actual.shape == (n, oh, ow, oc)
+    assert actual.dtype == expected.dtype
+    if requantize:
+        diff = (actual.cpu().int() - expected.int()).abs().max().item()
+        assert diff <= 1, f"INT8 requant residual max_diff={diff}"
+    else:
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("use_dsl_store", [False, True], ids=["handwritten", "dsl"])
+def test_int8_residual_scale_rounding(use_dsl_store):
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU hardware or model")
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch not in ("gfx946", "gfx948"):
+        pytest.skip("requires gfx946/gfx948")
+
+    from perf.convolution.conv_int8_api import conv2d_int8_bias_relu
+
+    data = torch.zeros((1, 16, 16, 128), dtype=torch.int8, device="cuda")
+    weight = torch.zeros((256, 1, 1, 128), dtype=torch.int8, device="cuda")
+    activation_scale = torch.ones(1, dtype=torch.float32, device="cuda")
+    weight_scale = torch.ones(256, dtype=torch.float32, device="cuda")
+    bias = torch.tensor([0.25, 0.25, -0.5, 1.0, 100.0, 0.75, 0.0, 0.0], device="cuda").repeat(32)
+    residual = torch.tensor([0, 2, 3, -5, 8, -2, 1, -1], dtype=torch.int8, device="cuda").repeat(1, 16, 16, 32)
+    output_inv_scale = torch.tensor([2.0], device="cuda")
+    for scale, expected_values in (
+        (torch.tensor(0.25, device="cuda"), [0, 2, 0, 0, 127, 0, 0, 0]),
+        (torch.tensor([0.5], device="cuda"), [0, 2, 2, 0, 127, 0, 1, 0]),
+    ):
+        result = conv2d_int8_bias_relu(
+            data, weight, activation_scale, weight_scale, bias, output_inv_scale=output_inv_scale,
+            residual=residual, residual_scale=scale, use_dsl_matrix_store=use_dsl_store,
+        )
+        expected = torch.tensor(expected_values, dtype=torch.int8).repeat(1, 16, 16, 32)
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("channels,issued_channels", [(64, 128), (96, 128), (256, 256), (320, 384)])
+@pytest.mark.parametrize("tile_units", [1, 4, 8])
+@pytest.mark.parametrize("extra_tiles", [1, 2])
+def test_int8_benchmark_model_metrics_k_padding(tmp_path, channels, issued_channels, tile_units, extra_tiles):
+    from perf.convolution.bench_conv_wasp import _output_tile_distribution, add_model_metrics
+
+    block_m, block_n, block_k, kernel_size = 256, 256, 128, 3
+    useful_k = channels * kernel_size**2
+    issued_k = issued_channels * kernel_size**2
+    issued_mmops = block_m * block_n * issued_k // (16 * 16 * 32 * tile_units)
+    stats = tmp_path / "m5out" / "0" / "0" / "stats.txt"
+    stats.parent.mkdir(parents=True)
+    lines = ["system.gcSimCycles 150000", "gcFrequency 1.5"]
+    for die in range(2):
+        tiles = tile_units + (die < extra_tiles)
+        prefix = f"system.shaders{die}.CUs0."
+        lines.extend([f"{prefix}completedWGs 1", f"{prefix}numInstrTypeExecuted::MMOP {tiles * issued_mmops}"])
+        for simd in range(4):
+            lines.extend([f"{prefix}SIMD{simd}.activeTimeCounter 100", f"{prefix}SIMD{simd}.mmopRunTimeCounter 10"])
+    stats.write_text("\n".join(lines) + "\n")
+    compute_ops = 2 * 512 * 320 * useful_k
+    result = dict(
+        grid_size=2, dtype="int8", gemm_mnk=[512, 320, useful_k], compute_ops=compute_ops,
+        options=dict(block_M=block_m, block_N=block_n, block_K=block_k, IC=channels, kernel_size=kernel_size),
+        mmac_tile_units=tile_units, output_tiles_by_cta_distribution=_output_tile_distribution(2, 1, extra_tiles, tile_units),
+    )
+    add_model_metrics(tmp_path, result)
+    assert result["output_tiles_by_cu_distribution"] == result["output_tiles_by_cta_distribution"]
+    assert result["tops"] == pytest.approx(compute_ops / 100 / 1e6)
+
+
+@pytest.mark.parametrize(
+    "m,oc,grid,enabled,tail_m,expected",
+    [(12544, 512, 96, True, 128, 8), (12250, 512, 96, True, 128, 0),
+     (12544, 512, 96, False, 128, 0), (1281, 259, 8, True, 128, 0), (1025, 259, 8, True, 128, 3),
+     (12544, 512, 96, True, 64, 16), (1025, 259, 8, True, 64, 3), (2211, 259, 16, True, 64, 9),
+     (1024, 320, 6, True, 128, 6), (513, 320, 4, True, 128, 3), (1792, 320, 12, True, 64, 12),
+     (1280, 128, 4, True, 128, 2)],
+)
+def test_int8_tail_balance_plan(m, oc, grid, enabled, tail_m, expected):
+    from perf.convolution.conv_int8 import _int8_tail_balance_count
+
+    assert _int8_tail_balance_count(m, oc, 256, 256, grid, enabled, True, False, tail_m=tail_m) == expected
+    assert _int8_tail_balance_count(m, oc, 256, 256, grid, enabled, False, False) == 0
+    assert _int8_tail_balance_count(m, oc, 256, 256, grid, enabled, True, True) == 0
+
+
+@pytest.mark.parametrize("grid,tail_n_blocks", [(4, 3), (8, 3), (12, 3), (12, 4), (96, 4), (96, 2)])
+def test_int8_grouped_tail_id_permutation(grid, tail_n_blocks):
+    from perf.convolution.conv_int8 import _int8_grouped_tail_id
+
+    mapped = [_int8_grouped_tail_id(cta, tail_n_blocks, grid) for cta in range(grid)]
+    assert sorted(mapped) == list(range(grid))
+    group_size = 2 * tail_n_blocks
+    grouped_extent = grid // group_size * group_size
+    assert mapped[grouped_extent:] == list(range(grouped_extent, grid))
+    for cta, tile in enumerate(mapped[:grouped_extent]):
+        assert tile // tail_n_blocks % 2 == cta % 2
+
+
+@pytest.mark.parametrize(
+    "oc,grid,main_requested,tail_requested,main_grouped,expected",
+    [
+        (256, 96, True, None, False, [0, 2, 1, 3, 4, 6, 5, 7]),
+        (256, 96, True, True, False, [0, 2, 1, 3, 4, 6, 5, 7]),
+        (320, 6, True, None, False, [0, 3, 1, 4, 2, 5]),
+        (320, 6, True, False, False, [0, 1, 2, 3, 4, 5]),
+        (320, 8, False, True, False, [0, 3, 1, 4, 2, 5, 6, 7]),
+        (320, 4, True, True, True, [0, 1, 2, 3]),
+        (512, 96, True, None, True, [0, 4, 1, 5, 2, 6, 3, 7]),
+        (512, 96, True, False, True, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (512, 96, False, None, False, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (128, 8, True, True, False, [0, 1, 2, 3, 4, 5, 6, 7]),
+    ],
+)
+def test_int8_tail_die_grouping_policy(oc, grid, main_requested, tail_requested, main_grouped, expected):
+    from perf.convolution.conv_int8 import _int8_die_grouping, _int8_grouped_tail_id
+
+    n_blocks, tail_n_blocks = (oc + 255) // 256, (oc + 127) // 128
+    group_main, group_tail = _int8_die_grouping(main_requested, tail_requested, n_blocks, tail_n_blocks, grid)
+    assert group_main is main_grouped
+    mapped = [_int8_grouped_tail_id(cta, tail_n_blocks, grid) if group_tail else cta for cta in range(grid)]
+    assert mapped[:len(expected)] == expected
+    assert sorted(mapped) == list(range(grid))
+
+
+@pytest.mark.parametrize(
+    "ic,kh,oc,requantize,tail_m,has_residual",
+    [(128, 1, 512, True, 128, True), (64, 3, 259, False, 128, True), (64, 3, 259, True, 128, True),
+     (128, 1, 512, True, 64, True), (64, 3, 259, True, 64, True), (128, 1, 512, True, 128, False),
+     (128, 1, 512, False, 64, True), (64, 3, 259, False, 64, True),
+     (128, 1, 512, False, 64, False), (64, 3, 259, False, 64, False)],
+)
+@pytest.mark.parametrize("block_k", [64, 128], ids=["bk64", "bk128"])
+def test_int8_residual_tail_balance(ic, kh, oc, requantize, tail_m, has_residual, block_k):
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU hardware or model")
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch != "gfx946":
+        pytest.skip("requires gfx946")
+
+    from perf.convolution.conv_int8_api import conv2d_int8_bias_relu
+
+    generator = torch.Generator().manual_seed(31)
+    height, width, grid = (33, 67, 16) if tail_m == 64 else (25, 41, 8)
+    data = torch.randint(-2, 3, (1, height, width, ic), generator=generator, dtype=torch.int8)
+    weight = torch.randint(-2, 3, (oc, kh, kh, ic), generator=generator, dtype=torch.int8)
+    act_scale = torch.tensor([0.25])
+    weight_scale = torch.full((oc,), 0.25)
+    bias = (torch.arange(oc) % 7 - 3).float() * 0.25
+    residual = torch.randint(-4, 5, (1, height, width, oc), generator=generator, dtype=torch.int8) if has_residual else None
+    residual_scale = torch.tensor(0.25, device="cuda") if has_residual and requantize else None
+    if residual is not None and not requantize:
+        residual = residual.half() * 0.25
+    expected = torch.nn.functional.conv2d(
+        data.permute(0, 3, 1, 2).float(), weight.permute(0, 3, 1, 2).float(), padding=kh // 2,
+    ).permute(0, 2, 3, 1)
+    expected = expected * (act_scale * weight_scale) + bias
+    if residual is not None:
+        expected += residual.float() * (0.25 if requantize else 1.0)
+    expected = torch.relu(expected)
+    expected = (expected * 2).clamp(0, 127).round().to(torch.int8) if requantize else expected.half()
+    actual = conv2d_int8_bias_relu(
+        data.cuda(), weight.cuda(), act_scale.cuda(), weight_scale.cuda(), bias.cuda(),
+        residual=residual.cuda() if residual is not None else None, residual_scale=residual_scale,
+        output_inv_scale=torch.tensor([2.0], device="cuda") if requantize else None,
+        padding=kh // 2, block_K=block_k, num_persistent_blocks=grid, use_tail_balance=True, tail_balance_m=tail_m,
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,grid,tail_m,channels,block_k",
+    [(1024, 6, 128, 128, 128), (513, 4, 128, 128, 128), (1025, 8, 128, 96, 128), (1792, 12, 64, 128, 64)],
+)
+def test_int8_compact_tail_balance(rows, grid, tail_m, channels, block_k):
+    if not torch.cuda.is_available():
+        pytest.skip("requires HCU hardware or model")
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch != "gfx946":
+        pytest.skip("requires gfx946")
+
+    from perf.convolution.conv_int8_api import conv2d_int8_bias_relu
+
+    oc = 320
+    generator = torch.Generator().manual_seed(32)
+    data = torch.randint(-3, 4, (1, 1, rows, channels), generator=generator, dtype=torch.int8)
+    weights = torch.randint(-3, 4, (oc, 1, 1, channels), generator=generator, dtype=torch.int8)
+    residual = torch.randint(-9, 10, (1, 1, rows, oc), generator=generator, dtype=torch.int8)
+    activation_scale = torch.tensor([0.25])
+    weight_scale = torch.full((oc,), 0.25)
+    bias = (torch.arange(oc) % 7 - 3).float() * 0.25
+    output_inv_scale = torch.tensor([2.0])
+    residual_scale = torch.tensor([0.25])
+    expected = (data.float() @ weights.reshape(oc, channels).float().T) * 0.0625 + bias + residual.float() * 0.25
+    expected = (expected.relu() * 2).round().clamp(0, 127).to(torch.int8)
+    actual = conv2d_int8_bias_relu(
+        data.cuda(), weights.cuda(), activation_scale.cuda(), weight_scale.cuda(), bias.cuda(),
+        output_inv_scale=output_inv_scale.cuda(), residual=residual.cuda(), residual_scale=residual_scale.cuda(),
+        num_persistent_blocks=grid, block_K=block_k, use_tail_balance=True, tail_balance_m=tail_m,
+    )
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
