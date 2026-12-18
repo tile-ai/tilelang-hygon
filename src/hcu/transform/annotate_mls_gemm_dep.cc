@@ -616,10 +616,8 @@ public:
 
   static PrimFunc Substitute(PrimFunc f) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!target.defined() || !TargetIsHCU(target.value())) {
-      return f;
-    }
-    if (!ContainsMlsTileOps(f->body)) {
+    if (!target.defined() || !TargetHcuHasAsyncCopy(target.value()) ||
+        !ContainsMlsTileOps(f->body)) {
       return f;
     }
     Map<Var, Buffer> buffer_map = BuildBufferMap(f);
@@ -637,7 +635,7 @@ public:
 
   static PrimFunc Materialize(PrimFunc f) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!target.defined() || !TargetIsHCU(target.value()) ||
+    if (!target.defined() || !TargetHcuHasAsyncCopy(target.value()) ||
         !ContainsMlsTileOps(f->body)) {
       return f;
     }
