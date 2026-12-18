@@ -174,7 +174,8 @@ int TargetHcuGetWarpSize(Target target) {
 int TargetHcuGetLdsBankCount(Target target) {
   ICHECK(TargetIsHCU(target)) << "TargetHcuGetLdsBankCount requires HCU target";
   const std::string arch = GetHcuArchString(target);
-  if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
+  if (arch == "gfx928" || arch == "gfx936" || arch == "gfx938" ||
+      arch == "gfx92a") {
     return 32;
   }
   if (arch == "gfx946" || arch == "gfx948") {
