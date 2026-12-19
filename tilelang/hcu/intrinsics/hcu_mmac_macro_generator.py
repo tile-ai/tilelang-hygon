@@ -1073,7 +1073,8 @@ class HCUMatrixCoreIntrinEmitter:
             f"{int(gran_m)}, {int(gran_ka)}, {int(gran_n)}, {int(gran_kb)}, "
             f"{int(scale_shape_ka)}, {int(scale_shape_kb)}, "
             f"{int(self.k_pack)}, {int(self.micro_size_k)}, {int(real_ab_type)}, "
-            f"{row_layout_a}, {row_layout_b}, {str(bool(clear_accum)).lower()}>"
+            f"{row_layout_a}, {row_layout_b}, {str(bool(clear_accum)).lower()}, "
+            f"{str(self.use_lit).lower()}, {str(self.use_lts).lower()}>"
         )
 
         @T.macro

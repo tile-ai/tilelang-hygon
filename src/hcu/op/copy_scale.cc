@@ -160,6 +160,8 @@ CopyScale::CopyScale(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
     node->tile_mn_ = args[9];
   }
 
+  node->use_hardware_wave_id_ =
+      GetIntAnnOrDefault(annotations, attr::kScaleHardwareWaveId, 0) != 0;
   node->granularity_mn_ =
       GetIntAnnOrDefault(annotations, attr::kScaleGranularityMN, 1);
   node->granularity_k_ =
@@ -342,7 +344,17 @@ Stmt CopyScaleNode::Lower(const LowerArgs &T, arith::Analyzer *analyzer) const {
   const int mn_warps = (role_ == 0) ? seg.m_seg : seg.n_seg;
   ICHECK_GE(mn_warps, 1);
 
-  PrimExpr warp_id = FloorDiv(T.thread_index - T.thread_bounds->min, warp_size);
+  PrimExpr warp_id;
+  if (use_hardware_wave_id_) {
+    const auto *thread_min = as_const_int(T.thread_bounds->min);
+    ICHECK(thread_min && *thread_min % warp_size == 0)
+        << "scale copy with hardware wave ID requires a wave-aligned scope";
+    // Reuse WDRA's hardware wave ID for scalar copy address calculations.
+    warp_id = Call(DataType::Int(32), tl::get_wave_id(), {}) -
+              IntImm(DataType::Int(32), *thread_min / warp_size);
+  } else {
+    warp_id = FloorDiv(T.thread_index - T.thread_bounds->min, warp_size);
+  }
 
   // The remapped buffer may already be flattened by LowerTileOp.  Addressing
   // metadata always comes from the logical buffer / ScaleView descriptor.
