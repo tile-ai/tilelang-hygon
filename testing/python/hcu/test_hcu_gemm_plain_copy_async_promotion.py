@@ -9,6 +9,7 @@ import pytest
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+import torch
 from hcu_test_utils import current_hcu_arch_string
 
 
@@ -50,6 +51,35 @@ def test_hcu_gemm_plain_copy_async_promotion():
     assert re.findall(r"tl::cp_async_wait<(\d+)>\(\);", source) == ["1", "0"]
     assert "load_async_lds" in source or "cp_async_gs" in source
     kernel.get_profiler().assert_allclose(lambda a, b: a @ b, atol=1e-2, rtol=1e-2)
+
+
+def test_hcu_gemm_idxen_zero_fills_wrapped_k_tail():
+    """K=288 reuses an LDS stage with 32 stale elements per operand."""
+    m, n, k, block_k = 128, 128, 288, 64
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, k), T.bfloat16),
+        B: T.Tensor((n, k), T.bfloat16),
+        C: T.Tensor((m, n), T.bfloat16),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((m, block_k), T.bfloat16)
+            B_shared = T.alloc_shared((n, block_k), T.bfloat16)
+            C_local = T.alloc_fragment((m, n), T.float32)
+            T.clear(C_local)
+            for ko in T.Pipelined(T.ceildiv(k, block_k), num_stages=2):
+                T.copy(A[0, ko * block_k], A_shared)
+                T.copy(B[0, ko * block_k], B_shared)
+                T.gemm(A_shared, B_shared, C_local, transpose_B=True)
+            T.copy(C_local, C)
+
+    kernel = tl.compile(main, out_idx=[2])
+    assert "tl::cp_async_gs_idxen_conditional<" in kernel.get_kernel_source()
+    a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.ones((n, k), device="cuda", dtype=torch.bfloat16)
+    result = kernel(a, b)
+    torch.testing.assert_close(result, torch.full_like(result, k), rtol=0, atol=0)
 
 
 def test_hcu_gemm_plain_copy_shared_at_bn_multiple_consumers():
