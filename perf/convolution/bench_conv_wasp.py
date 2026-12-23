@@ -59,12 +59,14 @@ MMAC_K = {"fp16": 16, "int8": 32}
 def _case_label(
     dtype, case, dsl_matrix_store, use_s_barrier, residual=False, tail_balance=False,
     tail_balance_m=128, block_k=None, residual_scale=None, group_tail_oc_tiles_on_die=None,
+    auto_schedule=False,
 ):
     if dtype == "fp16":
         return case
     res = "-residual" if residual else ""
     store = "-dsl" if dsl_matrix_store else ""
     sync = "-s-barrier" if use_s_barrier else ""
+    auto = "-auto" if auto_schedule else ""
     tail = "-tail-balance" if tail_balance else ""
     if tail_balance and tail_balance_m != 128:
         tail += f"-m{tail_balance_m}"
@@ -72,7 +74,7 @@ def _case_label(
         tail += "-tail-oc-grouped" if group_tail_oc_tiles_on_die else "-tail-oc-raw"
     bk = f"-bk{block_k}" if block_k not in (None, 128) else ""
     scale = f"-rs{residual_scale}" if residual_scale is not None else ""
-    return f"int8-{case}{res}{store}{sync}{tail}{bk}{scale}"
+    return f"int8-{case}{res}{store}{sync}{auto}{tail}{bk}{scale}"
 
 
 def _select_cases(dtype, case, output_dtype):
@@ -117,15 +119,19 @@ def run_case(args, directory):
     config = CASES[args.dtype][args.case]
     requantize = config.get("requantize", False)
     group_tail_oc_tiles_on_die = getattr(args, "group_tail_oc_tiles_on_die", None)
+    auto_schedule = bool(getattr(args, "auto_schedule", False))
     label = _case_label(
         args.dtype, args.case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
         args.tail_balance_m, args.block_k, args.residual_scale, group_tail_oc_tiles_on_die,
+        auto_schedule=auto_schedule,
     )
     if is_int8:
         from perf.convolution.conv_int8_api import get_conv_int8_kernel as get_kernel
-        from perf.convolution.conv_int8 import _int8_tail_balance_count
+        from perf.convolution.conv_int8 import _int8_tail_balance_count, select_int8_auto_schedule
 
         options = {**INT8_TUNING, **config, "use_s_barrier": args.s_barrier}
+        if auto_schedule:
+            options["auto_schedule"] = True
         if args.block_k is not None:
             options["block_K"] = args.block_k
         if args.residual:
@@ -164,14 +170,46 @@ def run_case(args, directory):
     grid_size = min(options["num_persistent_blocks"], output_tiles)
     tiles_per_cta, extra_tiles = divmod(output_tiles, grid_size)
     tile_units = 1
+    auto_plan = None
     if is_int8:
-        balanced_tiles = _int8_tail_balance_count(
-            m, oc, bm, bn, grid_size, args.tail_balance, args.s_barrier, args.dsl_matrix_store, tail_m=args.tail_balance_m,
-        )
-        if balanced_tiles:
-            extra_tiles = balanced_tiles
-            output_tiles = tiles_per_cta * grid_size + extra_tiles
-            tile_units = (bm // args.tail_balance_m) * (bn // 128)
+        if auto_schedule:
+            auto_plan = select_int8_auto_schedule(
+                n,
+                h,
+                w,
+                ic,
+                oc,
+                kernel_size=kh,
+                stride=stride,
+                dilation=dilation,
+                padding=padding,
+                block_M=bm,
+                block_N=bn,
+                block_K=options["block_K"],
+                num_persistent_blocks=options["num_persistent_blocks"],
+                requantize=requantize,
+                use_dsl_matrix_store=args.dsl_matrix_store,
+                group_oc_tiles_on_die=options.get("group_oc_tiles_on_die", True),
+                use_s_barrier=args.s_barrier,
+                use_tail_balance=True if args.tail_balance else None,
+                tail_balance_m=args.tail_balance_m if args.tail_balance else None,
+            )
+            grid_size = auto_plan["grid_size"]
+            tiles_per_cta = auto_plan["full_waves"]
+            if auto_plan["tail_tiles"]:
+                extra_tiles = auto_plan["tail_tiles"]
+                output_tiles = tiles_per_cta * grid_size + extra_tiles
+                tile_units = (bm // auto_plan["tail_balance_m"]) * (bn // auto_plan["effective_tail_n"])
+            else:
+                extra_tiles = auto_plan["total_blocks"] - tiles_per_cta * grid_size
+        else:
+            balanced_tiles = _int8_tail_balance_count(
+                m, oc, bm, bn, grid_size, args.tail_balance, args.s_barrier, args.dsl_matrix_store, tail_m=args.tail_balance_m,
+            )
+            if balanced_tiles:
+                extra_tiles = balanced_tiles
+                output_tiles = tiles_per_cta * grid_size + extra_tiles
+                tile_units = (bm // args.tail_balance_m) * (bn // 128)
     tile_distribution = _output_tile_distribution(grid_size, tiles_per_cta, extra_tiles, tile_units)
     result = dict(
         case=args.case.split("-", 1)[0],
@@ -193,8 +231,15 @@ def run_case(args, directory):
         result["epilogue"] = "requant" if requantize else "dequant"
         result["has_residual"] = bool(args.residual)
         result["residual_scale"] = args.residual_scale
-        result["use_tail_balance"] = args.tail_balance
-        result["tail_balance_m"] = args.tail_balance_m if args.tail_balance else None
+        result["auto_schedule"] = auto_schedule
+        if auto_plan is not None:
+            result["auto_schedule_plan"] = auto_plan
+            result["use_tail_balance"] = auto_plan["use_tail_balance"]
+            result["tail_balance_m"] = auto_plan["tail_balance_m"] if auto_plan["use_tail_balance"] else None
+            result["tail_balance_n"] = auto_plan["effective_tail_n"] if auto_plan["use_tail_balance"] else None
+        else:
+            result["use_tail_balance"] = args.tail_balance
+            result["tail_balance_m"] = args.tail_balance_m if args.tail_balance else None
         result["tail_balance_applied"] = tile_units > 1
         result["pipeline"] = "s-barrier" if args.s_barrier else "ebarrier"
     else:
@@ -341,8 +386,13 @@ def main():
     parser.add_argument("--residual-scale", type=float, help="per-tensor dequantization scale for an INT8 residual (default: unit scale)")
     parser.add_argument("--tail-balance", action="store_true", help="split eligible INT8 tail waves into smaller output tiles")
     parser.add_argument(
+        "--auto-schedule",
+        action="store_true",
+        help="enable HyTiS-style automatic dual-die layout and tail tier selection (INT8 only)",
+    )
+    parser.add_argument(
         "--tail-balance-m", type=int, choices=(64, 128), default=128,
-        help="tail tile rows; 64 supports FP16 output or INT8 output with fused residual",
+        help="tail tile rows; 64 supports FP16 or INT8 output (with or without residual)",
     )
     parser.add_argument(
         "--s-barrier",
@@ -405,14 +455,12 @@ def main():
         parser.error("--residual-scale requires --residual, INT8 output and a positive finite scale")
     if args.tail_balance and args.dtype != "int8":
         parser.error("--tail-balance requires INT8")
+    if args.auto_schedule and args.dtype != "int8":
+        parser.error("--auto-schedule requires INT8")
     if args.group_tail_oc_tiles_on_die is not None and (args.dtype != "int8" or not args.tail_balance):
         parser.error("--group-tail-oc-tiles-on-die/--no-group-tail-oc-tiles-on-die requires INT8 with --tail-balance")
-    if args.tail_balance_m == 64 and (
-        args.dtype != "int8" or not args.tail_balance or (
-            not args.residual and any(CASES[args.dtype][case].get("requantize") for case in selected_cases)
-        )
-    ):
-        parser.error("--tail-balance-m 64 requires INT8 convolution with --tail-balance and FP16 output or --residual with INT8 output")
+    if args.tail_balance_m == 64 and (args.dtype != "int8" or not args.tail_balance):
+        parser.error("--tail-balance-m 64 requires INT8 convolution with --tail-balance")
     if args.s_barrier is not None and args.dtype != "int8":
         parser.error("--s-barrier/--no-s-barrier requires INT8")
     if args.s_barrier is None:
@@ -431,6 +479,7 @@ def main():
         name = _case_label(
             args.dtype, case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
             args.tail_balance_m, args.block_k, args.residual_scale, args.group_tail_oc_tiles_on_die,
+            auto_schedule=args.auto_schedule,
         )
         case_dir = directory / name
         case_dir.mkdir(exist_ok=True)
@@ -471,6 +520,8 @@ def main():
             command.append("--residual")
         if args.residual_scale is not None:
             command.extend(["--residual-scale", str(args.residual_scale)])
+        if args.auto_schedule:
+            command.append("--auto-schedule")
         if args.tail_balance:
             command.append("--tail-balance")
             command.extend(["--tail-balance-m", str(args.tail_balance_m)])

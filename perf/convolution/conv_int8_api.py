@@ -6,7 +6,12 @@ from functools import lru_cache
 
 import torch
 
-from perf.convolution.conv_int8 import _MLS_B8_BYPASS_ALIGNMENT, _int8_geometry, conv_int8_bias_relu
+from perf.convolution.conv_int8 import (
+    _MLS_B8_BYPASS_ALIGNMENT,
+    _int8_geometry,
+    conv_int8_bias_relu,
+    select_int8_auto_schedule,
+)
 from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
 
@@ -37,12 +42,15 @@ def get_conv_int8_kernel(
     use_dsl_matrix_store: bool = False,
     group_oc_tiles_on_die: bool = True,
     group_tail_oc_tiles_on_die: bool | None = None,
+    use_adaptive_dual_die_layout: bool | None = None,
     use_s_barrier: bool = True,
     use_matrix_load_input: bool | None = None,
     has_residual: bool = False,
     has_residual_scale: bool = False,
-    use_tail_balance: bool = False,
-    tail_balance_m: int = 128,
+    use_tail_balance: bool | None = None,
+    tail_balance_m: int | None = None,
+    tail_balance_n: int | None = None,
+    auto_schedule: bool = False,
     device: torch.device | str | int | None = None,
 ):
     """Return a compiled kernel specialized to the static NHWC shape and device.
@@ -72,13 +80,51 @@ def get_conv_int8_kernel(
     residual. The unscaled specialization keeps its original argument list.
     With use_tail_balance=True, eligible single-producer CTA-barrier schedules split a
     partial wave into 128x128 output tiles without splitting K.
-    Set tail_balance_m=64 to try 64x128 tiles with FP16 output (with or without
-    residual) or INT8 output with fused INT8 residual.
+    Set tail_balance_m=64 to try 64x128 (or 64x256 with tail_balance_n=256)
+    tiles with FP16 or INT8 output (with or without residual).
+    Set auto_schedule=True to automatically choose dual-die adaptive layout and
+    TO-only / Two-Level / LO-only tail tiers (64x128, 128x128, 128x256 with
+    K-depth gating) based on the static shape and CU count; any explicitly passed
+    use_adaptive_dual_die_layout, use_tail_balance, tail_balance_m, or
+    tail_balance_n overrides the automatic selection.
     """
     padding, _, _ = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
     device_index, props, _ = _resolve_hcu_device(device)
     if num_persistent_blocks is None:
         num_persistent_blocks = props.multi_processor_count
+    if auto_schedule:
+        plan = select_int8_auto_schedule(
+            N,
+            H,
+            W,
+            IC,
+            OC,
+            kernel_size=kernel_size,
+            stride=stride,
+            dilation=dilation,
+            padding=padding,
+            block_M=block_M,
+            block_N=block_N,
+            block_K=block_K,
+            num_persistent_blocks=num_persistent_blocks,
+            requantize=requantize,
+            use_dsl_matrix_store=use_dsl_matrix_store,
+            group_oc_tiles_on_die=group_oc_tiles_on_die,
+            use_s_barrier=use_s_barrier,
+            use_tail_balance=use_tail_balance,
+            tail_balance_m=tail_balance_m,
+            tail_balance_n=tail_balance_n,
+            use_adaptive_dual_die_layout=use_adaptive_dual_die_layout,
+        )
+        resolved_adaptive = plan["use_adaptive_dual_die_layout"]
+        resolved_tail_balance = plan["use_tail_balance"]
+        resolved_tail_m = plan["tail_balance_m"]
+        resolved_tail_n = plan["tail_balance_n"]
+    else:
+        resolved_adaptive = False if use_adaptive_dual_die_layout is None else use_adaptive_dual_die_layout
+        resolved_tail_balance = False if use_tail_balance is None else use_tail_balance
+        resolved_tail_m = 128 if tail_balance_m is None else tail_balance_m
+        resolved_tail_n = tail_balance_n
     return _cached_kernel(
         device_index,
         (N, H, W, IC, OC),
@@ -96,12 +142,14 @@ def get_conv_int8_kernel(
         use_dsl_matrix_store=use_dsl_matrix_store,
         group_oc_tiles_on_die=group_oc_tiles_on_die,
         group_tail_oc_tiles_on_die=group_tail_oc_tiles_on_die,
+        use_adaptive_dual_die_layout=resolved_adaptive,
         use_s_barrier=use_s_barrier,
         use_matrix_load_input=use_matrix_load_input,
         has_residual=has_residual,
         has_residual_scale=has_residual_scale,
-        use_tail_balance=use_tail_balance,
-        tail_balance_m=tail_balance_m,
+        use_tail_balance=resolved_tail_balance,
+        tail_balance_m=resolved_tail_m,
+        tail_balance_n=resolved_tail_n,
     )
 
 

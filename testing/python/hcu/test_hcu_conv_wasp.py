@@ -183,6 +183,24 @@ def test_int8_api_cache_keys_and_default_grid(fake_compiler, monkeypatch):
         raw_tail = get_kernel(*shape, use_tail_balance=True, group_tail_oc_tiles_on_die=False)
         assert raw_tail is not default_tail and raw_tail is not grouped_tail
         assert calls[-1][1]["group_tail_oc_tiles_on_die"] is False
+        tail_n256 = get_kernel(*shape, use_tail_balance=True, use_adaptive_dual_die_layout=True, tail_balance_n=256)
+        assert tail_n256 is not default_tail
+        assert calls[-1][1]["use_adaptive_dual_die_layout"] is True
+        assert calls[-1][1]["tail_balance_n"] == 256
+        assert get_kernel(*shape, use_tail_balance=True, use_adaptive_dual_die_layout=True, tail_balance_n=128) is not tail_n256
+        # auto_schedule=True resolves to the exact same cache key as equivalent explicit options
+        auto_k = get_kernel(*shape, auto_schedule=True)
+        assert calls[-1][1]["use_adaptive_dual_die_layout"] is True
+        resolved_tail = calls[-1][1]["use_tail_balance"]
+        resolved_m = calls[-1][1]["tail_balance_m"]
+        resolved_n = calls[-1][1]["tail_balance_n"]
+        assert get_kernel(
+            *shape,
+            use_adaptive_dual_die_layout=True,
+            use_tail_balance=resolved_tail,
+            tail_balance_m=resolved_m,
+            tail_balance_n=resolved_n,
+        ) is auto_k
         assert get_kernel(*shape, device=1) is not kernel
         assert get_kernel(*shape, block_N=128) is not kernel
         assert get_kernel(128, *shape[1:]) is not kernel
@@ -555,9 +573,111 @@ def test_int8_tail_die_grouping_policy(oc, grid, main_requested, tail_requested,
 
 
 @pytest.mark.parametrize(
+    "m,oc,grid,steps,requantize,tail_n,expected_count,expected_eff_n",
+    [
+        # rem=32 (16x8=96+32): 4x (128x128) needs 128 > 96, auto 2x (128x256) needs 64 <= 96
+        (4096, 2048, 96, 4, False, None, 0, 128),      # shallow-K FP16 gated off
+        (4096, 2048, 96, 8, False, None, 64, 256),     # deep-K FP16 auto-enabled
+        (4096, 2048, 96, 9, False, None, 64, 256),     # 3x3 IC=128 FP16 auto-enabled
+        (4096, 2048, 96, 9, True, None, 0, 128),       # 3x3 IC=128 INT8 gated off (break-even)
+        (4096, 2048, 96, 12, True, None, 64, 256),     # steps=12 INT8 auto-enabled
+        (4096, 2048, 96, 18, True, None, 64, 256),     # 3x3 IC=256 INT8 auto-enabled
+        (4096, 2048, 96, 4, False, 256, 64, 256),      # explicit tail_n=256 overrides K-gate
+        (4096, 2048, 96, 9, False, 128, 0, 128),       # explicit tail_n=128 disables 2x fallback
+        # rem=34 (26x5=96+34, 2-rect irregular): 2x needs 68 <= 96
+        (6656, 1280, 96, 9, False, None, 68, 256),
+        # rem=44 (28x5=96+44, 2-rect irregular): 2x needs 88 <= 96
+        (7168, 1280, 96, 9, False, None, 88, 256),
+        # rem=49 (29x5=96+49): even 2x needs 98 > 96 -> falls back cleanly to 0
+        (7424, 1280, 96, 9, False, None, 0, 128),
+        # rem=9 (21x5=96+9): 4x (128x128) needs 36 <= 96 -> still prefers 4x even on shallow K
+        (5376, 1280, 96, 4, False, None, 36, 128),
+    ],
+)
+def test_int8_p1a_tail_n256_auto_gate(m, oc, grid, steps, requantize, tail_n, expected_count, expected_eff_n):
+    from perf.convolution.conv_int8 import _resolve_int8_tail_plan, _select_int8_dual_die_layout
+
+    m_blocks, n_blocks = (m + 255) // 256, (oc + 255) // 256
+    full_waves = (m_blocks * n_blocks) // grid
+    kind, group = _select_int8_dual_die_layout(
+        m_blocks, n_blocks, 256, 256, grid, dual_die=True, full_waves=full_waves,
+        m=m, oc=oc, use_tail_balance=True, tail_m=128, tail_n=tail_n, steps=steps, requantize=requantize,
+    )
+    rects, count, eff_n = _resolve_int8_tail_plan(
+        m, oc, 256, 256, grid, True, True, False,
+        tail_m=128, tail_n=tail_n, layout_kind=kind, group_size=group,
+        allow_irregular=True, steps=steps, requantize=requantize,
+    )
+    assert count == expected_count
+    assert eff_n == expected_eff_n
+    if count:
+        assert len(rects) <= 3
+        assert sum(r[5] for r in rects) == count
+
+
+@pytest.mark.parametrize(
+    "shape,ks,grid,requantize,overrides,exp_mode,exp_tb,exp_m,exp_n,exp_grid,exp_tiles",
+    [
+        # 1) Exact wave multiple (12x8=96): TO-only with adaptive dual-die layout
+        ((12, 16, 16, 256, 2048), 1, 96, False, {}, "TO-only", False, 128, None, 96, 0),
+        # 2) Two-Level small rem=4 (20x5=96+4): picks 64x128 (8x -> 32 tiles)
+        ((32, 16, 10, 128, 1280), 3, 96, False, {}, "Two-Level", True, 64, 128, 96, 32),
+        # 3) Two-Level small rem=9 (21x5=96+9) pure INT8: picks 64x128 (8x -> 72 tiles)
+        ((21, 16, 16, 128, 1280), 3, 96, True, {}, "Two-Level", True, 64, 128, 96, 72),
+        # 4) Two-Level medium rem=16 (28x4=96+16): 64x128 needs 128 > 96 -> picks 128x128 (4x -> 64 tiles)
+        ((28, 16, 16, 128, 1024), 3, 96, False, {}, "Two-Level", True, 128, 128, 96, 64),
+        # 5) Two-Level rem=32 deep K (steps=9 FP16): picks 128x256 (2x -> 64 tiles)
+        ((16, 16, 16, 128, 2048), 3, 96, False, {}, "Two-Level", True, 128, 256, 96, 64),
+        # 6) Two-Level rem=32 shallow K (steps=4 FP16): gated off -> TO-only
+        ((16, 16, 16, 512, 2048), 1, 96, False, {}, "TO-only", False, 128, None, 96, 0),
+        # 7) Two-Level rem=32 INT8 steps=9 (<12): gated off -> TO-only
+        ((16, 16, 16, 128, 2048), 3, 96, True, {}, "TO-only", False, 128, None, 96, 0),
+        # 8) Two-Level rem=32 INT8 steps=18 (>=12): picks 128x256 (2x -> 64 tiles)
+        ((16, 16, 16, 256, 2048), 3, 96, True, {}, "Two-Level", True, 128, 256, 96, 64),
+        # 9) Two-Level rem=52 (> grid/2): no split fits -> TO-only
+        ((37, 16, 16, 256, 1024), 3, 96, False, {}, "TO-only", False, 128, None, 96, 0),
+        # 10) LO-only tiny batch (4x2=8 < 96): expands 8 -> 64 CTAs (64x128)
+        ((4, 16, 16, 128, 512), 3, 96, False, {}, "LO-only", True, 64, 128, 64, 64),
+        # 11) LO-only medium batch (8x2=16 < 96): 8x=128 > 96 -> picks 4x (128x128 -> 64 CTAs)
+        ((8, 16, 16, 128, 512), 3, 96, True, {}, "LO-only", True, 128, 128, 64, 64),
+        # 12) LO-only larger batch (8x4=32 < 96) deep K: picks 2x (128x256 -> 64 CTAs)
+        ((8, 16, 16, 128, 1024), 3, 96, False, {}, "LO-only", True, 128, 256, 64, 64),
+        # 13) LO-only partial M/OC (M=130, OC=120 -> 1 coarse block): 64x128 gives 3 fine blocks > 1
+        ((1, 10, 13, 128, 120), 3, 96, True, {}, "LO-only", True, 64, 128, 3, 3),
+        # 14) LO-only single tiny pixel (M=32, OC=64 -> 1 coarse block, 1 fine block): no expansion -> TO-only
+        ((1, 4, 8, 128, 64), 3, 96, True, {}, "TO-only", False, 128, None, 1, 0),
+        # 15) Explicit override use_tail_balance=False disables tail splitting even in auto_schedule
+        ((32, 16, 10, 128, 1280), 3, 96, False, {"use_tail_balance": False}, "TO-only", False, 128, None, 96, 0),
+        # 16) Explicit override tail_balance_m=128 overrides 64x128 preference
+        ((32, 16, 10, 128, 1280), 3, 96, False, {"tail_balance_m": 128}, "Two-Level", True, 128, 128, 96, 16),
+    ],
+)
+def test_int8_p2_auto_schedule(
+    shape, ks, grid, requantize, overrides, exp_mode, exp_tb, exp_m, exp_n, exp_grid, exp_tiles
+):
+    from perf.convolution.conv_int8 import select_int8_auto_schedule
+
+    plan = select_int8_auto_schedule(
+        *shape,
+        kernel_size=ks,
+        padding=ks // 2,
+        num_persistent_blocks=grid,
+        requantize=requantize,
+        **overrides,
+    )
+    assert plan["mode"] == exp_mode
+    assert plan["use_tail_balance"] is exp_tb
+    assert plan["tail_balance_m"] == exp_m
+    assert plan["tail_balance_n"] == exp_n
+    assert plan["grid_size"] == exp_grid
+    assert plan["tail_tiles"] == exp_tiles
+
+
+@pytest.mark.parametrize(
     "ic,kh,oc,requantize,tail_m,has_residual",
     [(128, 1, 512, True, 128, True), (64, 3, 259, False, 128, True), (64, 3, 259, True, 128, True),
      (128, 1, 512, True, 64, True), (64, 3, 259, True, 64, True), (128, 1, 512, True, 128, False),
+     (128, 1, 512, True, 64, False), (64, 3, 259, True, 64, False),
      (128, 1, 512, False, 64, True), (64, 3, 259, False, 64, True),
      (128, 1, 512, False, 64, False), (64, 3, 259, False, 64, False)],
 )
