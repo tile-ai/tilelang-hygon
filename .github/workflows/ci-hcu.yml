@@ -1,3 +1,8 @@
+# READ FIRST: this workflow runs pull request code (fork PRs included) in the base
+# repository's context, inside a --privileged container on a self-hosted GPU runner
+# that also has /var/run/docker.sock mounted. The `ready-hcu` label is the only
+# thing between an outside contributor and that runner - never add `secrets.*` here.
+#
 # Hygon HCU self-hosted CI (opt-in).
 #
 # Mirrors the GitLab staging test job (.gitlab-ci.yml): a base DTK image with DTK
@@ -22,16 +27,14 @@
 #
 # SECURITY, read before touching this file: this workflow builds and tests PR code
 # under pull_request_target, i.e. in the base repo's trusted context on the
-# self-hosted runner. checkout is pinned to v4 ON PURPOSE: v5.1.0 / v7 refuse fork
-# PR code in this event by default ("pwn request" protection; their
-# `allow-unsafe-pr-checkout` defaults to false), while v4 does not enforce that
-# check. Do NOT bump the checkout version without also setting
-# `allow-unsafe-pr-checkout: true` - a plain bump makes every fork PR fail at
-# Checkout with "Refusing to check out fork pull request code". Mitigations:
+# self-hosted runner. The checkout step only ever checks out TRUSTED code (the base
+# branch); the PR is merged in afterwards with a plain `git fetch` of
+# refs/pull/<n>/merge. That is why `allow-unsafe-pr-checkout` is not needed, and why
+# bumping actions/checkout keeps working - the action never sees fork code. It does
+# NOT make running fork code safe, though; the mitigations are:
 #   * `permissions: contents: read` - the token cannot write.
 #   * NO `secrets.*` in this workflow, and none may be added: PR code runs here.
 #   * `persist-credentials: false` on checkout.
-#   * `ref: refs/pull/<n>/head` is read from the base repo, no `repository:` override.
 #   * The `ready-hcu` label is the trust boundary: only someone with write access
 #     may add it. Treat adding it as approving execution of that PR's code.
 #   * The job container is --privileged (hy-smi/CIsmi need device access) and the
@@ -153,17 +156,32 @@ jobs:
       # --privileged required for hy-smi/CIsmi; verified on nmz27 Harbor image + bridge network
       options: --privileged --ipc=host --shm-size=64g --group-add=video --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --ulimit stack=-1:-1 --ulimit memlock=-1:-1 --device=/dev/kfd --device=/dev/dri -v /usr/local/hyhal:/usr/local/hyhal:ro -v /opt/hyhal:/opt/hyhal:ro
     steps:
-      - name: Checkout repository
-        # 刻意钉 v4：v5.1.0 / v7 在 pull_request_target 下默认拒绝取 fork 代码，v4 目前不拦。
-        # 升级这个版本前先读文件头的 SECURITY 段。
-        uses: actions/checkout@v4
+      # Only trusted code goes through actions/checkout: the base branch (or the
+      # pushed ref for `push`). The PR is merged in below with plain git, so the
+      # action's pwn-request guard never applies and no allow-unsafe-pr-checkout
+      # opt-in is needed - this also survives a future bump of the action version.
+      - name: Check out base (trusted)
+        uses: actions/checkout@v5
         with:
-          # refs/pull/<n>/head 是 base 仓库里的 PR head 引用（不写 repository: 即 base 仓库），
-          # 不依赖 fork 仓库的可见性；`&&`/`||` 让 push / workflow_dispatch 回落到事件自身的 sha。
-          ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
+          fetch-depth: 1
           persist-credentials: false
-          fetch-depth: 0
-          submodules: recursive
+          submodules: false
+
+      - name: Move to the PR merge commit
+        if: github.event_name == 'pull_request_target'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # container runs as root, workspace is owned by the runner user (git >= 2.35)
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # refs/pull/<n>/merge exists only while the PR merges cleanly into its base
+          if ! git fetch --no-tags --depth=1 origin \
+              "+refs/pull/${{ github.event.pull_request.number }}/merge:refs/remotes/pull/merge"; then
+            echo "::error::refs/pull/${{ github.event.pull_request.number }}/merge is missing (PR has conflicts?)"
+            exit 1
+          fi
+          git checkout --detach refs/remotes/pull/merge
 
       - name: Prepare DTK environment and pip index
         run: |
@@ -221,12 +239,14 @@ jobs:
           bash /tmp/hcu_llvm_installer.sh
 
       - name: Sync submodules
+        shell: bash
         run: |
-          # 容器以 root 运行，workspace 由 runner 用户创建，git>=2.35 会拒绝
-          git config --global --add safe.directory "$PWD"
+          set -euo pipefail
+          # container runs as root, workspace is owned by the runner user (git >= 2.35)
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           for i in $(seq 0 9); do
             echo "submodule sync attempt ${i}"
-            # 必须放进 if 里，否则 sh -e 会立刻退出，重试形同虚设
+            # must stay inside `if`: the shell is -e, an unguarded failure kills the retry loop
             if git submodule sync --recursive && git submodule update --init --recursive; then
               echo "download submodule success"
               break
