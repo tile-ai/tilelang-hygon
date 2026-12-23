@@ -11,6 +11,7 @@ from tilelang.hcu.intrinsics.hcu_mmac_layout import (
     make_gemm_fragment_hcu,
 )
 from tilelang.hcu.intrinsics.hcu_mmac_macro_generator import HCUMatrixCoreIntrinEmitter
+from tilelang.language.builtin import get_wave_id
 from tilelang.layout.swizzle import make_hcu_swizzled_layout, make_linear_layout
 from tilelang.transform.simplify import _Simplify
 from tilelang.utils.language import is_fragment, is_full_region, is_shared, is_shared_dynamic
@@ -490,17 +491,13 @@ class GemmHCUMMAC(GemmBase):
         b_local_dtype = _mls_local_dtype(b_dtype, fp4_mmac_mode=fp4_mmac_mode)
         assert is_full_region(C_region), "Fragment output C must be a full region"
 
-        thread_binding = thread_var
+        # m0 is uniform within a wave. Use lane zero so the emitter still
+        # handles the consumer scope offset, warp order and N recompute.
+        thread_binding = get_wave_id() * emitter.WARP_SIZE if _int_annotation(annotations, "tl.hcu.scale_hw_wave_id") else thread_var
 
         def _build_m0():
-            tx, warp_n_idx, warp_m_idx = emitter.extract_thread_binding(thread_binding)
-            _ = tx
-            # Per-wave segment bases (non-recompute MN), matching ds_scale_copy.
-            n_seg = int(emitter.block_col_warps_no_recompute)
+            _, warp_n_idx, warp_m_idx = emitter.extract_thread_binding(thread_binding)
             a_row = row_base_a + warp_m_idx * segment_rows_a
-            # N-recompute waves share the same physical ScaleB segment.
-            if emitter.block_col_warps_no_recompute != emitter.block_col_warps:
-                warp_n_idx = warp_n_idx % n_seg
             b_row = row_base_b + warp_n_idx * segment_rows_b
             return (b_row << 16) | a_row
 
