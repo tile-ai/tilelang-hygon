@@ -7,24 +7,32 @@ from tilelang import tvm as tvm
 from tvm.target import Target
 
 
-def match_global_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+[__launch_bounds__\(\d+\)\s+]\w+"
-    for line in source.split("\n"):
-        if annotation in line:
-            matched = re.findall(pattern, line)
-            if len(matched) >= 1:
-                return source.index(matched[0])
+from tilelang.utils.kernel_decl import iter_global_kernel_decls
+
+
+def _find_global_kernel_start(source: str, annotation: str) -> int:
+    decls = iter_global_kernel_decls(source)
+    if annotation == "__global__":
+        if decls:
+            return decls[0].global_start
+        raise ValueError("No global kernel found in the source code")
+
+    target_name = annotation[:-1] if annotation.endswith("(") and annotation[:-1].isidentifier() else None
+    for decl in decls:
+        if target_name is not None:
+            if decl.name == target_name:
+                return decl.global_start
+        elif annotation in source[decl.global_start : decl.lparen_pos + 1]:
+            return decl.global_start
     raise ValueError("No global kernel found in the source code")
+
+
+def match_global_kernel(source: str, annotation: str = "__global__") -> int:
+    return _find_global_kernel_start(source, annotation)
 
 
 def match_declare_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+(?:__launch_bounds__\(\d+\)\s+)?\w+"
-    for line in source.split("\n"):
-        if annotation in line:
-            matched = re.findall(pattern, line)
-            if len(matched) >= 1:
-                return source.index(matched[0] + "(")
-    raise ValueError("No global kernel found in the source code")
+    return _find_global_kernel_start(source, annotation)
 
 
 def match_declare_kernel_cutedsl(source: str, annotation: str = "@cute.kernel") -> int:

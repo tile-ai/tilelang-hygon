@@ -19,6 +19,7 @@ from tvm.target import Target
 from tilelang.engine.callback import register_hcu_postproc_callback
 from tilelang.env import TILELANG_TEMPLATE_PATH, env
 from tilelang.transform.pass_config import PassConfigKey
+from tilelang.utils.kernel_decl import iter_global_kernel_decls
 
 
 def get_hcu_compiler() -> str:
@@ -107,25 +108,13 @@ def get_hcu_arch(hcu_path: str | None = None) -> str:
         return gpu_arch
 
 
-_GLOBAL_KERNEL_RE = re.compile(
-    r'extern\s+"C"\s+__global__\s+\w+(?:\s+__launch_bounds__\s*\([^)]*\))?\s+(\w+)\s*\(',
-    re.MULTILINE,
-)
-
-
 def _extract_device_kernel_symbols(code: str) -> list[str]:
-    return list(dict.fromkeys(_GLOBAL_KERNEL_RE.findall(code)))
+    return list(dict.fromkeys(decl.name for decl in iter_global_kernel_decls(code) if decl.is_extern_c))
 
 
 def _override_declares_symbols(override: str, symbols: list[str]) -> bool:
-    for sym in symbols:
-        if not re.search(
-            rf'(?:extern\s+"C"\s+)?__global__\s+.+?\b{re.escape(sym)}\s*\(',
-            override,
-            re.MULTILINE | re.DOTALL,
-        ):
-            return False
-    return True
+    declared = {decl.name for decl in iter_global_kernel_decls(override)}
+    return all(sym in declared for sym in symbols)
 
 
 def _sanitize_hcu_visible_text(text: str) -> str:
@@ -332,9 +321,8 @@ def _extract_device_bundle_asm(path, temp):
     return extracted_path
 
 
-def _extract_kernel_names_from_code(code):
-    pattern = re.compile(r'(?:extern\s+"C"\s+)?__global__\s+void(?:\s+__\w+__\s*\([^)]*\))*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
-    return set(pattern.findall(code))
+def _extract_kernel_names_from_code(code: str) -> set[str]:
+    return {decl.name for decl in iter_global_kernel_decls(code)}
 
 
 def _parse_asm_map(raw):
