@@ -457,6 +457,77 @@ def test_int8_conv_fused_residual(n, h, w, ic, oc, kh, requantize, use_dsl_store
         torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "ic,kh,dual",
+    [(512, 1, False), (640, 1, True), (128, 3, False)],
+)
+def test_int8_s_barrier_rolled_pairs(ic, kh, dual):
+    """Exercise the first rendezvous, odd K step and phase carry into a second tile."""
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx946":
+        pytest.skip("requires gfx946 hardware or model")
+    from perf.convolution.conv_int8 import conv_int8_bias_relu
+
+    gen = torch.Generator().manual_seed(42)
+    x = torch.randint(-4, 5, (2, 16, 16, ic), generator=gen, dtype=torch.int8)
+    weight = torch.randint(-4, 5, (256, kh, kh, ic), generator=gen, dtype=torch.int8)
+    scale = (torch.arange(256) % 5 + 1).float() / 64
+    bias = (torch.arange(256) % 7 - 3).float() / 4
+    acc = torch.nn.functional.conv2d(
+        x.permute(0, 3, 1, 2).float(), weight.permute(0, 3, 1, 2).float(), padding=kh // 2,
+    ).permute(0, 2, 3, 1).reshape(-1, 256)
+    expected = ((acc * scale + bias) * 2).clamp(0, 127).round().to(torch.int8)
+    kernel = conv_int8_bias_relu(
+        2, 16, 16, ic, 256, kernel_size=kh, padding=kh // 2, num_persistent_blocks=1,
+        requantize=True, use_s_barrier=True, dual_producer=dual,
+    )
+    actual = kernel(x.cuda(), weight.cuda(), torch.ones(1, device="cuda"), scale.cuda(), bias.cuda(), torch.tensor([2.0], device="cuda"))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def test_int8_s_barrier_consumer_parameter_mapping():
+    """Check every OC in both four-wave consumer groups, including the second K tile."""
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx946":
+        pytest.skip("requires gfx946 hardware or model")
+    from perf.convolution.conv_int8 import conv_int8_bias_relu
+
+    # The center tap sums two channel blocks to produce row numbers 1..16.
+    # C0 owns rows 1..8, C1 owns rows 9..16. Every (scale, bias) pair is unique.
+    x = torch.zeros((1, 16, 16, 256), dtype=torch.int8)
+    x[0, :, :, 0] = torch.arange(1, 9, dtype=torch.int8).repeat(2)[:, None]
+    x[0, 8:, :, 128] = 8
+    weight = torch.zeros((256, 3, 3, 256), dtype=torch.int8)
+    weight[:, 1, 1, [0, 128]] = 1
+    oc = torch.arange(256)
+    scale = (oc // 60 + 1).float()
+    bias = (oc % 60).float()
+    rows = torch.arange(1, 17).repeat_interleave(16)[:, None]
+    expected = (rows * scale + bias).to(torch.int8)  # All results are integers in [1, 123].
+    kernel = conv_int8_bias_relu(
+        1, 16, 16, 256, 256, kernel_size=3, padding=1, num_persistent_blocks=1,
+        requantize=True, use_s_barrier=True,
+    )
+    one = torch.ones(1, device="cuda")
+    actual = kernel(x.cuda(), weight.cuda(), one, scale.cuda(), bias.cuda(), one)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def test_int8_requant_output_scale_rounding():
+    """Pre-scaling the bias and weights changes 2.5 to the next larger float."""
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx946":
+        pytest.skip("requires gfx946 hardware or model")
+    from perf.convolution.conv_int8 import conv_int8_bias_relu
+
+    x = torch.ones((1, 16, 16, 128), dtype=torch.int8)
+    weight = torch.zeros((256, 1, 1, 128), dtype=torch.int8)
+    weight[..., 0] = 10
+    scale = torch.full((256,), 0.025)
+    bias = torch.tensor([1.3125, 0.0, -1.0, 100.0]).repeat(64)
+    kernel = conv_int8_bias_relu(1, 16, 16, 128, 256, kernel_size=1, num_persistent_blocks=1, requantize=True)
+    actual = kernel(x.cuda(), weight.cuda(), torch.ones(1, device="cuda"), scale.cuda(), bias.cuda(), torch.tensor([1.6], device="cuda"))
+    expected = torch.tensor([2, 0, 0, 127], dtype=torch.int8).repeat(256, 64)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("use_dsl_store", [False, True], ids=["handwritten", "dsl"])
 def test_int8_residual_scale_rounding(use_dsl_store):
     if not torch.cuda.is_available():

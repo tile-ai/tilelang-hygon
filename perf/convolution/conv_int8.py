@@ -186,18 +186,29 @@ TL_DEVICE void requant_store(const int32_t *src, const float *weight_scale,
     }
     ::tl::static_for<0, RowsPerLane, 1>{}([&](auto row) {
       const uint32_t res4 = HasResidual ? static_cast<uint32_t>(packed[row.value]) : 0u;
-      if constexpr (HasResidual && HasResidualScale) {
+      if constexpr (!HasResidual || HasResidualScale) {
         auto convert_pair = [&](auto col) {
           constexpr int source = ((row_atom * 2 + row.value / 4) * AtomCols + col_atom) * 16
                                  + col.value * 4 + row.value % 4;
           constexpr int scale_col = col_atom * 4 + col.value;
           FloatPair value;
-          ::tl::static_for<0, 2, 1>{}([&](auto index) {
-            constexpr int channel = scale_col + index.value;
-            const int8_t skip = static_cast<int8_t>(res4 >> ((col.value + index.value) * 8));
-            float conv = fmaf(float(src[source + index.value * 4]), scales[channel], bias[channel]);
-            value[index.value] = fmaf(float(skip), residual_scale, conv);
-          });
+          if constexpr (HasResidual) {
+            ::tl::static_for<0, 2, 1>{}([&](auto index) {
+              constexpr int channel = scale_col + index.value;
+              const int8_t skip = static_cast<int8_t>(res4 >> ((col.value + index.value) * 8));
+              float conv = fmaf(float(src[source + index.value * 4]), scales[channel], bias[channel]);
+              value[index.value] = fmaf(float(skip), residual_scale, conv);
+            });
+          } else {
+            // Keep the original FMA then multiply rounding order for both channels.
+            FloatPair input, mult, add;
+            ::tl::static_for<0, 2, 1>{}([&](auto index) {
+              input[index.value] = float(src[source + index.value * 4]);
+              mult[index.value] = scales[scale_col + index.value];
+              add[index.value] = bias[scale_col + index.value];
+            });
+            asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(value) : "v"(input), "v"(mult), "v"(add));
+          }
           FloatPair factors = {residual_scale, output_inv_scale};
           asm("v_pk_mul_f32 %0, %1, %2 op_sel:[0,1]" : "=v"(value) : "v"(value), "s"(factors));
           ::tl::static_for<0, 2, 1>{}([&](auto index) {
@@ -1357,17 +1368,19 @@ def conv_int8_bias_relu(
             load_input(A, a0_shared, m_start, channel, sample, slot, phase, A_FREE_PING, A_READY_PING, first_ping)
         if issue_b:
             load_weight(B_filter, b_shared, n_start, channel, sample, slot, phase, first_ping)
-        if dual_producer and rendezvous:
-            # C0 uses A0 first, and both consumers use B before C1 uses A1.
-            T.sched_barrier(0)
-            T.sync_warp()
-            T.sched_barrier(0)
+        if dual_producer:
+            if rendezvous:
+                # C0 uses A0 first, and both consumers use B before C1 uses A1.
+                T.sched_barrier(0)
+                T.sync_warp()
+                T.sched_barrier(0)
         if issue_a:
             load_input(A, a1_shared, m_start + a1_shared.shape[1], channel, sample, slot, phase, A1_FREE_PING, A1_READY_PING, False)
         T.sched_barrier(0)
-        if not dual_producer and rendezvous:
-            T.sync_warp()
-            T.sched_barrier(0)
+        if not dual_producer:
+            if rendezvous:
+                T.sync_warp()
+                T.sched_barrier(0)
 
     @T.macro
     def issue_channel_group(
@@ -1382,7 +1395,6 @@ def conv_int8_bias_relu(
         load_channel,
         channel_count,
         k_base,
-        first_group,
         issue_a,
         issue_b,
     ):
@@ -1391,8 +1403,10 @@ def conv_int8_bias_relu(
             for sample in T.unroll(samples):
                 offset = dc * samples + sample
                 step = channel * samples + offset
-                # The first full pair and an unpaired tail have no rendezvous.
-                rendezvous = offset % 2 == 1 and (not first_group or offset > 1)
+                # Use the logical step within this tile, independent of K rotation.
+                # T.unroll indices are symbolic here. Keep both predicates as expressions.
+                rendezvous = step > 1 and step % 2 == 1
+                first_ping = step == 0
                 issue_stage(
                     A,
                     B_filter,
@@ -1406,7 +1420,7 @@ def conv_int8_bias_relu(
                     k_base + step,
                     issue_a,
                     issue_b,
-                    first_group and offset == 0,
+                    first_ping,
                     rendezvous,
                 )
 
@@ -1416,24 +1430,7 @@ def conv_int8_bias_relu(
         if use_matrix_load_filter:
             # Advance two channels at a time to keep the unrolled tap parity fixed.
             if channel_pairs >= 1:
-                issue_channel_group(
-                    A,
-                    B_filter,
-                    a0_shared,
-                    a1_shared,
-                    b_shared,
-                    m_start,
-                    n_start,
-                    0,
-                    first_channel,
-                    2,
-                    k_base,
-                    True,
-                    issue_a,
-                    issue_b,
-                )
-            if channel_pairs > 1:
-                for pair in T.Serial(1, channel_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
+                for pair in T.Serial(0, channel_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
                     load_channel = 2 * pair + first_channel
                     if stagger_groups > 1:
                         load_channel = T.if_then_else(load_channel >= 2 * channel_pairs, load_channel - 2 * channel_pairs, load_channel)
@@ -1449,7 +1446,6 @@ def conv_int8_bias_relu(
                         load_channel,
                         2,
                         k_base,
-                        False,
                         issue_a,
                         issue_b,
                     )
@@ -1466,7 +1462,6 @@ def conv_int8_bias_relu(
                     channel_tiles - 1,
                     1,
                     k_base,
-                    channel_pairs == 0,
                     issue_a,
                     issue_b,
                 )
@@ -1624,53 +1619,29 @@ def conv_int8_bias_relu(
         T.sched_barrier(0)
 
     @T.macro
-    def consume_s_barrier_ping(a_shared, b_shared, accum, a, b, free, ready, second_consumer, ping_slot, ping_phase, first):
+    def consume_s_barrier_ping(a_shared, b_shared, accum, a, b, free, ready, second_consumer, ping_slot, ping_phase, need_bar):
         read_slot(a_shared, b_shared, a, b, ping_slot, ping_phase, free, ready, second_consumer)
         T.call_extern("tl::set_prio<3>", dtype="void")
-        if not second_consumer and not first:
+        if need_bar:
             T.sync_warp()
         T.sched_barrier(0)
-        T.gemm(a, b, accum, clear_accum=first, transpose_B=True, annotations=mmac_annotations)
+        T.gemm(a, b, accum, clear_accum=False, transpose_B=True, annotations=mmac_annotations)
         T.call_extern("tl::set_prio<0>", dtype="void")
         T.sched_barrier(0)
 
     @T.macro
-    def consume_s_barrier_pong(a_shared, b_shared, accum, a, b, free, ready, second_consumer, pong_slot, pong_phase, rendezvous):
+    def consume_s_barrier_pong(a_shared, b_shared, accum, a, b, free, ready, second_consumer, pong_slot, pong_phase, need_bar):
         read_slot(a_shared, b_shared, a, b, pong_slot, pong_phase, free, ready, second_consumer)
         if second_consumer:
             T.call_extern("tl::set_prio<1>", dtype="void")
         else:
             T.call_extern("tl::set_prio<2>", dtype="void")
         T.gemm(a, b, accum, transpose_B=True, annotations=mmac_annotations)
-        if second_consumer and rendezvous:
+        if need_bar:
             T.sched_barrier(0)
             T.sync_warp()
             T.sched_barrier(0)
         T.call_extern("tl::set_prio<0>", dtype="void")
-
-    @T.macro
-    def consume_s_barrier_pair(
-        a_shared,
-        b_shared,
-        accum,
-        a,
-        b,
-        a_pong,
-        b_pong,
-        free,
-        ready,
-        second_consumer,
-        ping_slot,
-        ping_phase,
-        pong_slot,
-        pong_phase,
-        first,
-        rendezvous_after_pong,
-    ):
-        consume_s_barrier_ping(a_shared, b_shared, accum, a, b, free, ready, second_consumer, ping_slot, ping_phase, first)
-        consume_s_barrier_pong(
-            a_shared, b_shared, accum, a_pong, b_pong, free, ready, second_consumer, pong_slot, pong_phase, rendezvous_after_pong
-        )
 
     @T.macro
     def consume_s_barrier(a_shared, b_shared, accum, a, b, a_pong, b_pong, free, ready, second_consumer, k_base):
@@ -1678,80 +1649,38 @@ def conv_int8_bias_relu(
         pong_slot = ping_slot ^ 1
         ping_phase = k_base >> 1
         pong_phase = (k_base + 1) >> 1
-        if full_k_pairs == 2 and not second_consumer:
-            # A one-trip steady loop gets folded, spilling C0's accumulator.
-            # Keep both pongs in the same rolled loop for this short reduction.
-            consume_s_barrier_ping(a_shared, b_shared, accum, a, b, free, ready, False, ping_slot, ping_phase & 1, True)
-            for pair in T.Serial(full_k_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
-                if pair != 0:
-                    consume_s_barrier_ping(a_shared, b_shared, accum, a, b, free, ready, False, ping_slot, (ping_phase + pair) & 1, False)
+        T.clear(accum)
+        if full_k_pairs >= 1:
+            for pair in T.Serial(0, full_k_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
+                consume_s_barrier_ping(
+                    a_shared,
+                    b_shared,
+                    accum,
+                    a,
+                    b,
+                    free,
+                    ready,
+                    second_consumer,
+                    ping_slot,
+                    (ping_phase + pair) & 1,
+                    (not second_consumer) and (pair > 0),
+                )
                 consume_s_barrier_pong(
-                    a_shared, b_shared, accum, a_pong, b_pong, free, ready, False, pong_slot, (pong_phase + pair) & 1, False
-                )
-        else:
-            if full_k_pairs >= 1:
-                consume_s_barrier_pair(
                     a_shared,
                     b_shared,
                     accum,
-                    a,
-                    b,
                     a_pong,
                     b_pong,
                     free,
                     ready,
                     second_consumer,
-                    ping_slot,
-                    ping_phase & 1,
                     pong_slot,
-                    pong_phase & 1,
-                    True,
-                    full_k_pairs > 1,
-                )
-            loop_end = full_k_pairs - 1 if second_consumer else full_k_pairs
-            if loop_end > 1:
-                for pair in T.Serial(1, loop_end, annotations={"tl.hcu_loop_unroll_disable": True}):
-                    consume_s_barrier_pair(
-                        a_shared,
-                        b_shared,
-                        accum,
-                        a,
-                        b,
-                        a_pong,
-                        b_pong,
-                        free,
-                        ready,
-                        second_consumer,
-                        ping_slot,
-                        (ping_phase + pair) & 1,
-                        pong_slot,
-                        (pong_phase + pair) & 1,
-                        False,
-                        True,
-                    )
-            if second_consumer and full_k_pairs > 1:
-                # Peel C1's final pair so there is no CTA barrier before the epilogue.
-                consume_s_barrier_pair(
-                    a_shared,
-                    b_shared,
-                    accum,
-                    a,
-                    b,
-                    a_pong,
-                    b_pong,
-                    free,
-                    ready,
-                    second_consumer,
-                    ping_slot,
-                    (ping_phase + full_k_pairs - 1) & 1,
-                    pong_slot,
-                    (pong_phase + full_k_pairs - 1) & 1,
-                    False,
-                    False,
+                    (pong_phase + pair) & 1,
+                    second_consumer and (pair < full_k_pairs - 1),
                 )
         if steps % 2:
             read_slot(a_shared, b_shared, a, b, ping_slot, (ping_phase + full_k_pairs) & 1, free, ready, second_consumer)
-            T.gemm(a, b, accum, clear_accum=steps == 1, transpose_B=True, annotations=mmac_annotations)
+            T.gemm(a, b, accum, clear_accum=False, transpose_B=True, annotations=mmac_annotations)
         T.sched_barrier(0)
 
     @T.macro
