@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 /*!
  * \file hcu/distributed/ipc/ipc_runtime.h
  * \brief HIP IPC helpers used by the HCU IPC distributed backend.

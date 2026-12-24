@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 /*!
  * \file hcu/distributed/stream.cc
  * \brief TVM ROCm stream bridge for HCU IPC launches.

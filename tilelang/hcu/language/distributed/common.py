@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """HCU distributed scalar intrinsics."""
 
 from tvm import DataType, tirx

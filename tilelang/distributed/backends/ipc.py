@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """HIP IPC arena and peer mapping lifecycle for HCU distributed kernels."""
 
 from __future__ import annotations

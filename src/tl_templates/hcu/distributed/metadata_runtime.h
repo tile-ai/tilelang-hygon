@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // HIP-only accessors and envelope validation; private payloads stay
 // backend-owned.
 #ifndef TILELANG_HCU_DISTRIBUTED_METADATA_RUNTIME_H_

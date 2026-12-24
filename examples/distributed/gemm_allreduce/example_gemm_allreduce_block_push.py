@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Persistent owner-Push AllReduce with device-owned producer/consumer counters.
 Initialize ready, arrived, done, comm_completed and consumed once to zero.
 Enqueue fused, completion wait, then a stream-ordered RCCL barrier before reuse.

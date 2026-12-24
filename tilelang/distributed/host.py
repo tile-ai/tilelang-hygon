@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Backend-neutral module binding and initialization/launch stream ordering."""
 
 from contextlib import contextmanager

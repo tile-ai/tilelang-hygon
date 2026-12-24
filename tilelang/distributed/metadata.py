@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Versioned distributed envelope and artifact compatibility checks."""
 
 from functools import cache

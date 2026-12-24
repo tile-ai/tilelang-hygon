@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 from tilelang.backend.target import determine_target
 from tilelang.hcu.target import with_hcu_target_attrs
 

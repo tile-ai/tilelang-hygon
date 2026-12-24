@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Persistent Pull AllGather + GEMM: local-first computation and reclaimed CTAs.
 
 Each rank provides FP16 A_local[M/world, K] and B[K, N], and receives C[M, N].

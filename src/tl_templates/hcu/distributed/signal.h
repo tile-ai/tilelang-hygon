@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 /*!
  * \file tl_templates/hcu/distributed/signal.h
  * \brief System-scope signaling on directly accessible HCU global memory.

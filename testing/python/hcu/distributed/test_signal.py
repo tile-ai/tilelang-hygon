@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Signal API validation and source-only HCU lowering; no device launch."""
 
 import pytest

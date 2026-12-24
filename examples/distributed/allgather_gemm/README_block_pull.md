@@ -32,7 +32,7 @@ torchrun --standalone --nproc_per_node=8 \
   --M 8192 --N 8192 --K 8192 --compute-blocks 64 --benchmark --repeats 30
 ```
 
-需要本仓库已构建的 HCU/IPC Python 环境，以及支持对应 DCU 指令的 DTK/AICC 工具链。示例面向单节点 2/4/8 卡 gfx936（每卡 80 CU），HIP 库路径为 `/opt/dtk/hip/lib/libamdhip64.so`。
+需要本仓库已构建的 HCU/IPC Python 环境，以及支持对应 HCU 指令的 DTK/AICC 工具链。示例面向单节点 2/4/8 卡 gfx936（每卡 80 CU），HIP 库路径为 `/opt/dtk/hip/lib/libamdhip64.so`。
 
 `--M/--N/--K` 各自默认 4096；M 必须是正的 `256 × world` 倍数，N 和 K 必须是正的 256 倍数。支持满足这些条件的矩形尺寸。`--compute-blocks` 接受 64 或 72，分别对应初始 64/16、72/8；本版本下表性能只测了默认 64/16，不代表 72/8 更快。
 

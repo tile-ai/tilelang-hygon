@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Two-kernel HCU IPC GEMM + AllReduce example.
 
 Launch with two or more same-node P2P-capable HCU ranks, for example:

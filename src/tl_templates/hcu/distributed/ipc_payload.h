@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // IPC-private payload offsets; never part of another backend's payload.
 #ifndef TILELANG_HCU_DISTRIBUTED_IPC_PAYLOAD_H_
 #define TILELANG_HCU_DISTRIBUTED_IPC_PAYLOAD_H_

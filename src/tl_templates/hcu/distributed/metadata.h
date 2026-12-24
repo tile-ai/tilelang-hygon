@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 // Distributed wire ABI. This header is the sole source of host/device
 // constants. Bump kAbiVersion for incompatible layout, field semantics or
 // helper signatures.

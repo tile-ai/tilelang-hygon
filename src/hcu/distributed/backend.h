@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 /*!
  * \file hcu/distributed/backend.h
  * \brief Compile-time backend selection for HCU distributed code generation.

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """CPU-only dispatch regressions for fresh and disk-cached TVM FFI adapters."""
 
 from contextlib import nullcontext

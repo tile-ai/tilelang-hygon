@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Backend-neutral host APIs for TileLang distributed kernels."""
 
 from .allocator import (

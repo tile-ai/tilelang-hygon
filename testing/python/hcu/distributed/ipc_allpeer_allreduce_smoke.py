@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Multi-rank HCU IPC all-peer pull AllReduce smoke, launched by MPI."""
 
 import gc

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Actual tensor storage/alias checks and collective close rejection on HCU."""
 
 import gc

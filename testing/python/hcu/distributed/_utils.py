@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """MPI/torchrun helpers with automatic idle-HCU selection."""
 
 from __future__ import annotations

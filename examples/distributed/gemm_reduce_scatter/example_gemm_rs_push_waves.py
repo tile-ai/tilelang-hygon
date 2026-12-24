@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 """Persistent GEMM + reduce-scatter with system-scope IPC ready flags.
 
 Two TileLang kernels: persistent GEMM/push and waiting local reduce, followed

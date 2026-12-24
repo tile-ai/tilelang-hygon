@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: MIT
+
 /*!
  * \file tl_templates/hcu/distributed/distributed.h
  * \brief Device-side helpers shared by HCU IPC distributed kernels.
