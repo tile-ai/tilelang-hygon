@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from threading import Lock, RLock
 from typing import Any
 from collections.abc import Callable
@@ -10,13 +11,17 @@ from .allocator import get_distributed_backend_registration
 from .metadata import metadata_layout
 
 
-@contextmanager
-def tvm_hcu_stream(device: int, stream: int):
-    """Temporarily bind TVM's ROCm device stream to a PyTorch HIP stream."""
+@cache
+def _stream_functions():
     from tilelang import tvm
 
-    get_stream = tvm.ffi.get_global_func("tl.hcu.distributed.get_tvm_stream")
-    set_stream = tvm.ffi.get_global_func("tl.hcu.distributed.set_tvm_stream")
+    return tvm.ffi.get_global_func("tl.hcu.distributed.get_tvm_stream"), tvm.ffi.get_global_func("tl.hcu.distributed.set_tvm_stream")
+
+
+@contextmanager
+def tvm_hcu_stream(device: int, stream: int):
+    """Cache the FFI functions, never the current stream or device."""
+    get_stream, set_stream = _stream_functions()
     previous = int(get_stream(device))
     set_stream(device, int(stream))
     try:
@@ -48,11 +53,9 @@ class _DistributedMetadataBinding:
             or (backend is not None and self.backend != backend)
         ):
             raise RuntimeError("Distributed kernel cannot be rebound to a different allocator, context, device or backend")
-        if (
-            self.registration is not allocator.backend_registration
-            or allocator.backend_id != self.registration.backend_id
-            or get_distributed_backend_registration(self.backend) is not self.registration
-        ):
+        # Registration is immutable and append-only. Check the live allocator
+        # against the identity bound at initialization without a registry lookup.
+        if self.registration is not allocator.backend_registration or allocator.backend_id != self.registration.backend_id:
             raise RuntimeError("Distributed kernel registry identity/backend_id cannot be rebound")
 
 
@@ -71,6 +74,28 @@ class DistributedMetadataInitializer:
     def __init__(self, requirements=None) -> None:
         self.requirements = requirements
         self.binding: _DistributedMetadataBinding | None = None
+        self._execution_module = None
+        self._helper_module = None
+        self._helper = None
+
+    def find_module(self, execution_module):
+        """Resolve the helper once for the actual executable and its imports."""
+        if execution_module is None:
+            return None
+        if execution_module == self._execution_module:
+            return self._helper_module
+        name = self.requirements["init_spec"]["initialize"]["name"]
+        for module in (execution_module, *(getattr(execution_module, "imports", None) or ())):
+            try:
+                helper = module.get_function(name, query_imports=False)
+            except AttributeError:
+                continue
+            if helper is not None:
+                self._execution_module = execution_module
+                self._helper_module = module
+                self._helper = helper
+                return module
+        return None
 
     def initialize(self, module: Any, allocator: Any, *, backend=None) -> bool:
         """Launch the module helper when its cached allocator generation is stale.
@@ -90,6 +115,8 @@ class DistributedMetadataInitializer:
             self.binding.validate(allocator, backend)
             if self.binding.module != module:
                 raise RuntimeError("Distributed kernel cannot switch its initialized module")
+            if self.binding.generation == allocator.generation:
+                return False
         registration = get_distributed_backend_registration(backend)
         if allocator.backend_registration is not registration or allocator.backend_id != registration.backend_id:
             raise RuntimeError("Distributed allocator registry identity/backend_id cannot be rebound")
@@ -109,14 +136,11 @@ class DistributedMetadataInitializer:
             )
         from .metadata import validate_envelope, incompatible, requirements_for_backend
 
-        requirements = self.requirements or requirements_for_backend(backend)
-        spec = requirements["init_spec"]
-        try:
-            helper = module.get_function(spec["initialize"]["name"], query_imports=False)
-        except AttributeError as error:
-            raise incompatible("module does not contain the common distributed initializer") from error
-        if helper is None:
+        if self.requirements is None:
+            self.requirements = requirements_for_backend(backend)
+        if module != self._helper_module and self.find_module(module) != module:
             raise incompatible("module does not contain the common distributed initializer")
+        helper = self._helper
         payload = allocator.metadata
         layout = metadata_layout()
         validate_envelope(payload, registration.backend_id)
@@ -129,7 +153,8 @@ class DistributedMetadataInitializer:
         # FunctionInfo declares an opaque handle: pass the device pointer,
         # not a Tensor/NDArray descriptor.
         helper_arg = ctypes.c_void_p(metadata_tensor.data_ptr())
-        stream_ptr = int(tvm.ffi.get_global_func("tl.hcu.distributed.get_tvm_stream")(allocator.device))
+        get_stream, _ = _stream_functions()
+        stream_ptr = int(get_stream(allocator.device))
         init_stream = torch.cuda.ExternalStream(stream_ptr, device=allocator.device)
         produced = torch.cuda.Event()
         produced.record(torch.cuda.current_stream(allocator.device))
@@ -163,7 +188,7 @@ class DistributedMetadataInitializer:
         _module_bindings[module_key] = binding
         return True
 
-    def launch(self, launch: Callable[[], Any], *, backend=None) -> Any:
+    def launch(self, launch: Callable[..., Any], *args, backend=None) -> Any:
         """Validate once and enqueue work after metadata initialization.
 
         The shared lock serializes host submissions, not GPU completion.
@@ -184,4 +209,4 @@ class DistributedMetadataInitializer:
                 if binding.ready_event is not None:
                     stream.wait_event(binding.ready_event)
                 with tvm_hcu_stream(binding.device, stream.cuda_stream):
-                    return launch()
+                    return launch(*args)

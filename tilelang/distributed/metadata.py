@@ -100,13 +100,13 @@ def reject_unsupported_execution_backend(source, execution_backend_name, *, supp
     )
 
 
-def validate_artifact_source(source, target):
-    """Reject incompatible distributed artifacts before dlopen, including direct reload."""
+def validate_artifact_source(source, target) -> bool:
+    """Validate before dlopen and report whether the source requires distributed metadata."""
     if target.kind.name != "hcu" or not str(target.attrs.get("dist_backend", "")):
-        return
+        return False
     source = _source_text(source)
     if not source_uses_distributed_metadata(source):
-        return
+        return False
     markers = re.findall(r"^// tilelang_distributed_abi: (\d+):(\d+)$", source or "", re.MULTILINE)
     if len(markers) != 1:
         raise incompatible("cached/exported kernel is missing its versioned distributed ABI descriptor")
@@ -115,6 +115,7 @@ def validate_artifact_source(source, target):
     expected_backend = int(tvm.ffi.get_global_func("tl.GetHcuDistributedBackendId")(str(target.attrs["dist_backend"])))
     if (version, backend_id) != (expected_version, expected_backend):
         raise incompatible(f"cached/exported version/backend {version}/{backend_id}; expected {expected_version}/{expected_backend}")
+    return True
 
 
 def requirements_for_backend(name):
