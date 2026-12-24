@@ -95,45 +95,52 @@ TL_DEVICE int scalar_store_filter(int excess) {
 template <int BlockM, int BlockN, int AtomsPerBatch, bool CheckM, bool CheckN, bool ScalarFilters = false, typename Convert>
 TL_DEVICE void pack_store_converted(::tl::half_t *dst, int stride, int rows,
                                     int m_base, int n_base, int wave_base, Convert convert) {
-  static_assert(BlockM == 64 || BlockM == 128);
+  static_assert(BlockM == 32 || BlockM == 64 || BlockM == 128);
   static_assert(BlockN == 128 || BlockN == 256);
   static_assert(AtomsPerBatch == 2);
   constexpr int WaveM = BlockM / 2, WaveN = BlockN / 2;
+  constexpr int AtomRows = WaveM == 16 ? 16 : 32;
+  constexpr int AtomElements = AtomRows / 2;
   constexpr int AtomCols = WaveN / 32;
-  constexpr int Atoms = (WaveM / 32) * AtomCols;
+  constexpr int Atoms = (WaveM / AtomRows) * AtomCols;
   static_assert(Atoms % AtomsPerBatch == 0);
   const int wave = ::tl::get_warp_id() - wave_base;
   const int wm = wave % 2, wn = wave / 2;
-  auto boundary_filter = [](int excess) {
+  auto boundary_filter = [](int excess, auto tile) {
     if constexpr (ScalarFilters)
-      return scalar_store_filter<32>(excess);
+      return scalar_store_filter<tile.value>(excess);
     else
-      return ::tl::max(0, ::tl::min(32, excess));
+      return ::tl::max(0, ::tl::min(static_cast<int>(tile.value), excess));
   };
-  ::tl::half_t packed[16 * AtomsPerBatch];
+  ::tl::half_t packed[AtomElements * AtomsPerBatch];
   ::tl::static_for<0, Atoms / AtomsPerBatch, 1>{}([&](auto batch) {
-    ::tl::static_for<0, AtomsPerBatch * 16, 1>{}([&](auto j) {
-      constexpr int i = batch.value * AtomsPerBatch * 16 + j.value;
-      constexpr int row_span = 16 * AtomCols;
+    ::tl::static_for<0, AtomsPerBatch * AtomElements, 1>{}([&](auto j) {
+      constexpr int i = batch.value * AtomsPerBatch * AtomElements + j.value;
+      constexpr int row_span = AtomElements * AtomCols;
       // The same permutation as T.copy from this GEMM C layout to the
       // 32x32 B16 Alt4 store layout, parameterized by per-wave N extent.
       constexpr int source = (i / row_span) * row_span
-                           + ((i % 16) / 8) * (8 * AtomCols)
-                           + ((i % row_span) / 16) * 8
+                           + ((i % AtomElements) / 8) * (8 * AtomCols)
+                           + ((i % row_span) / AtomElements) * 8
                            + (i % 2) * 4 + ((i % 8) / 2);
       packed[j.value] = convert(::tl::number<source>{}, ::tl::number<i>{});
     });
     ::tl::static_for<0, AtomsPerBatch, 1>{}([&](auto j) {
       constexpr int atom = batch.value * AtomsPerBatch + j.value;
-      const int m = m_base + wm * WaveM + (atom / AtomCols) * 32;
+      const int m = m_base + wm * WaveM + (atom / AtomCols) * AtomRows;
       const int n = n_base + wn * WaveN + (atom % AtomCols) * 32;
-      const int mf = CheckM ? boundary_filter(m + 32 - rows) : 0;
-      const int nf = CheckN ? boundary_filter(n + 32 - stride) : 0;
+      const int mf = CheckM ? boundary_filter(m + AtomRows - rows, ::tl::number<AtomRows>{}) : 0;
+      const int nf = CheckN ? boundary_filter(n + 32 - stride, ::tl::number<32>{}) : 0;
       const auto resource = ::tl::mls::make_mls_resource(
           static_cast<const void *>(dst + static_cast<int64_t>(m) * stride + n),
           stride, nf, mf, ::tl::mls::detail::mfmt_traits<4>::value);
-      const auto data = *reinterpret_cast<const ::tl::int32x8_t *>(packed + j.value * 16);
-      __builtin_hcu_matrix_store_32x32_b16(data, resource, 0, true, true, false, false);
+      if constexpr (AtomRows == 16) {
+        const auto data = *reinterpret_cast<const ::tl::int32x4_t *>(packed + j.value * AtomElements);
+        __builtin_hcu_matrix_store_32x16_b16(data, resource, 0, true, true, false, false);
+      } else {
+        const auto data = *reinterpret_cast<const ::tl::int32x8_t *>(packed + j.value * AtomElements);
+        __builtin_hcu_matrix_store_32x32_b16(data, resource, 0, true, true, false, false);
+      }
     });
     // Compiler scheduling constraint only; emits no GPU instruction or wait.
     __builtin_amdgcn_sched_barrier(0);
