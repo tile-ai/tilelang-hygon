@@ -34,9 +34,9 @@ TL_DEVICE void hcu_direct_load_global_to_lds_impl_offen(
           static_cast<std::uint64_t>(static_cast<u32>(src_element_space_size)) *
           sizeof(T)));
 
-  const std::int32_t element_offset_bytes =
-      is_valid ? global_offset * static_cast<std::int32_t>(sizeof(T))
-               : src_element_space_size * static_cast<std::int32_t>(sizeof(T));
+  const std::uint32_t element_offset_bytes =
+      is_valid ? static_cast<u32>(global_offset) * static_cast<u32>(sizeof(T))
+               : static_cast<u32>(src_resource.z);
 
   T *lds_ptr = lds_base_ptr + lds_offset;
   auto const lds_ptr_sgpr =
@@ -195,18 +195,6 @@ TL_DEVICE void cp_async_gs_idxen_impl(uint32_t lds_base, int32x4_t src_resource,
       static_cast<uint32_t>(src_thread_byte_offset), 0, 0, 0);
 }
 
-template <int N> TL_DEVICE void clear_cp_async_lds(void *lds_lane_ptr) {
-  if constexpr (N == 4) {
-    *reinterpret_cast<uint32_t *>(lds_lane_ptr) = 0;
-  } else if constexpr (N == 8) {
-    typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
-    *reinterpret_cast<uint32x2_t *>(lds_lane_ptr) = uint32x2_t{0, 0};
-  } else {
-    typedef uint32_t uint32x4_t __attribute__((ext_vector_type(4)));
-    *reinterpret_cast<uint32x4_t *>(lds_lane_ptr) = uint32x4_t{0, 0, 0, 0};
-  }
-}
-
 } // namespace detail
 
 template <int N, int SmemOffset = 0>
@@ -227,29 +215,27 @@ TL_DEVICE void cp_async_gs_idxen(uint32_t lds_base, int32x4_t src_resource,
                                                 src_thread_byte_offset, idxen);
 }
 
+// For structured loads, src_resource.z is the first out-of-bounds record.
+// Let the hardware zero-fill it using the same LDS wrap as a valid load.
+// A flat store would interpret the wrap bits as part of the address.
 template <int N, int SmemOffset = 0>
 TL_DEVICE void
 cp_async_gs_idxen_conditional(void *lds_base_ptr, int32x4_t src_resource,
                               std::int32_t src_thread_byte_offset,
                               std::int32_t idxen, bool condition) {
-  if (condition) {
-    cp_async_gs_idxen<N, SmemOffset>(lds_base_ptr, src_resource,
-                                     src_thread_byte_offset, idxen);
-  } else {
-    detail::clear_cp_async_lds<N>(lds_base_ptr);
-  }
+  const std::int32_t record_index = condition ? idxen : src_resource.z;
+  cp_async_gs_idxen<N, SmemOffset>(lds_base_ptr, src_resource,
+                                   src_thread_byte_offset, record_index);
 }
 
 template <int N, int SmemOffset = 0>
-TL_DEVICE void cp_async_gs_idxen_conditional(
-    void *lds_lane_ptr, uint32_t lds_base, int32x4_t src_resource,
-    std::int32_t src_thread_byte_offset, std::int32_t idxen, bool condition) {
-  if (condition) {
-    cp_async_gs_idxen<N, SmemOffset>(lds_base, src_resource,
-                                     src_thread_byte_offset, idxen);
-  } else {
-    detail::clear_cp_async_lds<N>(lds_lane_ptr);
-  }
+TL_DEVICE void
+cp_async_gs_idxen_conditional(uint32_t lds_base, int32x4_t src_resource,
+                              std::int32_t src_thread_byte_offset,
+                              std::int32_t idxen, bool condition) {
+  const std::int32_t record_index = condition ? idxen : src_resource.z;
+  cp_async_gs_idxen<N, SmemOffset>(lds_base, src_resource,
+                                   src_thread_byte_offset, record_index);
 }
 
 template <int N>
