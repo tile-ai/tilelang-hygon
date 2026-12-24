@@ -3297,15 +3297,24 @@ void CodeGenTileLangHCU::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ptx_cp_async()) ||
              op->op.same_as(tl::hcu_cp_async_idxen())) {
     int total_bytes = GetTileLangCPAsyncTransferBytes(op);
-    std::string annotated_wrap_index;
-    if (auto value = op->annotations.Get(tl::attr::kHcuLdsWrapIndex)) {
-      annotated_wrap_index = this->PrintExpr(Downcast<PrimExpr>(value.value()));
+    bool use_idxen = op->op.same_as(tl::hcu_cp_async_idxen());
+    auto lds_base = use_idxen
+                        ? cp_async_idxen_lds_base_uses_.find(GetRef<Call>(op))
+                        : cp_async_idxen_lds_base_uses_.end();
+    std::string dst;
+    if (lds_base != cp_async_idxen_lds_base_uses_.end()) {
+      dst = lds_base->second.name;
+    } else {
+      std::string annotated_wrap_index;
+      if (auto value = op->annotations.Get(tl::attr::kHcuLdsWrapIndex)) {
+        annotated_wrap_index =
+            this->PrintExpr(Downcast<PrimExpr>(value.value()));
+      }
+      dst = ApplyCPAsyncLdsWrap(op, target_, this->PrintExpr(op->args[0]),
+                                annotated_wrap_index);
     }
-    std::string dst = ApplyCPAsyncLdsWrap(
-        op, target_, this->PrintExpr(op->args[0]), annotated_wrap_index);
     std::string src = this->PrintExpr(op->args[1]);
     std::string size = std::to_string(total_bytes);
-    bool use_idxen = op->op.same_as(tl::hcu_cp_async_idxen());
     if (use_idxen) {
       ICHECK_EQ(op->args.size(), 6U);
       ICHECK(IsValidCPAsyncTransferBytes(total_bytes));
@@ -3325,20 +3334,13 @@ void CodeGenTileLangHCU::VisitExpr_(const CallNode *op, std::ostream &os) {
       ICHECK(resource != cp_async_idxen_resource_var_names_.end());
       std::string idxen = PrintExpr(op->args[4]);
       std::string condition = PrintExpr(op->args[3]);
-      PrimExpr call_ref = GetRef<Call>(op);
-      auto lds_base = cp_async_idxen_lds_base_uses_.find(call_ref);
+      this->stream << "tl::cp_async_gs_idxen_conditional<" << size;
       if (lds_base != cp_async_idxen_lds_base_uses_.end()) {
-        this->stream << "tl::cp_async_gs_idxen_conditional<" << size << ", "
-                     << lds_base->second.smem_offset << ">(" << dst << ", "
-                     << lds_base->second.name << ", " << resource->second
-                     << ", " << source_offset_bytes << ", " << idxen << ", "
-                     << condition << ");\n";
-      } else {
-        this->stream << "tl::cp_async_gs_idxen_conditional<" << size << ">("
-                     << dst << ", " << resource->second << ", "
-                     << source_offset_bytes << ", " << idxen << ", "
-                     << condition << ");\n";
+        this->stream << ", " << lds_base->second.smem_offset;
       }
+      this->stream << ">(" << dst << ", " << resource->second << ", "
+                   << source_offset_bytes << ", " << idxen << ", " << condition
+                   << ");\n";
     } else {
       auto resource = cp_async_resource_var_names_.find(source->buffer_var);
       ICHECK(resource != cp_async_resource_var_names_.end());
