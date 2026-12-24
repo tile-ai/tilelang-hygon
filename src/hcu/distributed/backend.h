@@ -45,7 +45,7 @@ struct DistributedInitSpec {
 class TVM_DLL HcuDistributedBackend {
 public:
   virtual ~HcuDistributedBackend() = default;
-  virtual ffi::String name() const = 0;
+  virtual ffi::String Name() const = 0;
   bool Supports(DistributedCapability capability) const;
   virtual std::string EmitRankExpr() const = 0;
   virtual std::string EmitNumRanksExpr() const = 0;

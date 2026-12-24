@@ -16,37 +16,49 @@ incoming contributions with the local contribution and write the reduced results
 to the local output shard. Data transfers and reductions operate on chunks
 within each tile.
 """
+
 import tilelang.language as T
 
 
 def persistent_gemm_owner_push_rs(
-    M, N, K, rank, compute_blocks=64,
-    chunk_rows=16, chunk_cols=256, tile_parts=2, world=8,
-    BM=256, BN=256, BK=16, BLOCKS=80,
+    M,
+    N,
+    K,
+    rank,
+    compute_blocks=64,
+    chunk_rows=16,
+    chunk_cols=256,
+    tile_parts=2,
+    world=8,
+    BM=256,
+    BN=256,
+    BK=16,
+    BLOCKS=80,
 ):
     if (BM, BN, BK) != (256, 256, 16):
         raise ValueError("the hand-written pipeline requires 256x256x16 GEMM tiles")
     if not isinstance(BLOCKS, int) or BLOCKS < 2:
         raise ValueError("BLOCKS must be an integer greater than one")
-    if world not in (2,4,8):
+    if world not in (2, 4, 8):
         raise ValueError("world must be 2,4,or 8")
-    if min(M,N)<=0 or M%BM or N%BN or K<64 or K%64:
+    if min(M, N) <= 0 or M % BM or N % BN or K < 64 or K % 64:
         raise ValueError("full256x256tiles and local K divisible by64 required")
-    total_tiles=(M//BM)*(N//BN)
-    if M%(BM*world) or total_tiles%world or not 0<=rank<world or not 1<=compute_blocks<BLOCKS:
+    total_tiles = (M // BM) * (N // BN)
+    if M % (BM * world) or total_tiles % world or not 0 <= rank < world or not 1 <= compute_blocks < BLOCKS:
         raise ValueError("valid rank, tiles divisible by world, and 1 <= compute_blocks < BLOCKS required")
-    if tile_parts not in (1,2,4,8) or chunk_rows not in (16,32,64,128,256) or chunk_cols not in (32,64,128,256):
+    if tile_parts not in (1, 2, 4, 8) or chunk_rows not in (16, 32, 64, 128, 256) or chunk_cols not in (32, 64, 128, 256):
         raise ValueError("unsupported stripe count or chunk geometry")
-    stripe_rows=BM//tile_parts
-    if chunk_rows>stripe_rows:
+    stripe_rows = BM // tile_parts
+    if chunk_rows > stripe_rows:
         raise ValueError("chunk must fit within a tile stripe")
-    owned=total_tiles//world;comm_blocks=BLOCKS-compute_blocks
-    tasks=owned*tile_parts;chunks=stripe_rows//chunk_rows*(BN//chunk_cols)
-    block_M,block_N,block_K=BM,BN,BK
-    dtype,accum_dtype="float16","float32"
-    transpose_B=False
-    steady_wait,shared_0_wait=8,6
-    k_groups=K//(4*BK)
+    owned = total_tiles // world
+    comm_blocks = BLOCKS - compute_blocks
+    tasks = owned * tile_parts
+    chunks = stripe_rows // chunk_rows * (BN // chunk_cols)
+    block_M, block_N, block_K = BM, BN, BK
+    dtype, accum_dtype = "float16", "float32"
+    transpose_B = False
+    k_groups = K // (4 * BK)
 
     @T.macro
     def async_copy_a(A, A_shared, by, k_tile):
@@ -69,13 +81,17 @@ def persistent_gemm_owner_push_rs(
         )
 
     @T.prim_func
-    def fused(A: T.Tensor((M, K), dtype), B: T.Tensor((K, N), dtype),
-             partial: T.Tensor((total_tiles, BM, BN), dtype),
-             ready: T.Tensor((total_tiles, 32), "uint64"),
-             done: T.Tensor((owned, tile_parts, 32), "uint64"),
-             receive: T.Tensor((world, owned, BM, BN), dtype),
-             arrived: T.Tensor((owned, world, tile_parts, 32), "uint64"),
-             peers: T.Tensor((world, 4), "uint64"), comm_completed: T.Tensor((owned, tile_parts), "uint64")):
+    def fused(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        partial: T.Tensor((total_tiles, BM, BN), dtype),
+        ready: T.Tensor((total_tiles, 32), "uint64"),
+        done: T.Tensor((owned, tile_parts, 32), "uint64"),
+        receive: T.Tensor((world, owned, BM, BN), dtype),
+        arrived: T.Tensor((owned, world, tile_parts, 32), "uint64"),
+        peers: T.Tensor((world, 4), "uint64"),
+        comm_completed: T.Tensor((owned, tile_parts), "uint64"),
+    ):
         with T.Kernel(BLOCKS, threads=512) as block_id:
             if block_id < compute_blocks:
                 warp_idx = T.get_warp_idx()
@@ -266,90 +282,109 @@ def persistent_gemm_owner_push_rs(
                             T.signal_op(ready[tile, 0], produced, "set", rank)
                         T.sync_threads()
             else:
-                send_values=T.alloc_fragment((world-1,chunk_rows,chunk_cols),dtype)
-                values=T.alloc_fragment((world,chunk_rows,chunk_cols),dtype)
-                acc=T.alloc_fragment((chunk_rows,chunk_cols),accum_dtype)
-                result=T.alloc_fragment((chunk_rows,chunk_cols),dtype)
-                for turn in T.serial(T.ceildiv(tasks,comm_blocks)):
-                    task=block_id-compute_blocks+turn*comm_blocks
-                    if task<tasks:
-                        q=task//tile_parts;part=task%tile_parts
+                send_values = T.alloc_fragment((world - 1, chunk_rows, chunk_cols), dtype)
+                values = T.alloc_fragment((world, chunk_rows, chunk_cols), dtype)
+                acc = T.alloc_fragment((chunk_rows, chunk_cols), accum_dtype)
+                result = T.alloc_fragment((chunk_rows, chunk_cols), dtype)
+                for turn in T.serial(T.ceildiv(tasks, comm_blocks)):
+                    task = block_id - compute_blocks + turn * comm_blocks
+                    if task < tasks:
+                        q = task // tile_parts
+                        part = task % tile_parts
                         # Consumer-owned generation: never derive it from ready/arrived.
                         epoch_value = T.alloc_var("uint64", init=comm_completed[q, part] + T.uint64(1))
                         if T.get_thread_binding() == 0:
                             T.device_assert(epoch_value != 0, no_stack_info=True)
                         # One wave leader per LOCAL GEMM tile,including our own.
-                        if T.get_thread_binding()%64==0 and T.get_thread_binding()//64<world:
-                            local_owner=T.get_thread_binding()//64
-                            T.signal_wait_until(ready[q*world+local_owner,0],"ge",epoch_value)
+                        if T.get_thread_binding() % 64 == 0 and T.get_thread_binding() // 64 < world:
+                            local_owner = T.get_thread_binding() // 64
+                            T.signal_wait_until(ready[q * world + local_owner, 0], "ge", epoch_value)
                         T.sync_threads()
-                        T.call_extern("void","__builtin_amdgcn_fence",2,"")
+                        T.call_extern("void", "__builtin_amdgcn_fence", 2, "")
                         for chunk in T.serial(chunks):
-                            cy=part*stripe_rows+chunk//(BN//chunk_cols)*chunk_rows
-                            cx=chunk%(BN//chunk_cols)*chunk_cols
-                            for hop in T.unroll(world-1):
-                                owner=(rank+hop+1)%world
-                                T.copy(partial[q*world+owner,cy:cy+chunk_rows,cx:cx+chunk_cols],send_values[hop,:,:],coalesced_width=8)
+                            cy = part * stripe_rows + chunk // (BN // chunk_cols) * chunk_rows
+                            cx = chunk % (BN // chunk_cols) * chunk_cols
+                            for hop in T.unroll(world - 1):
+                                owner = (rank + hop + 1) % world
+                                T.copy(
+                                    partial[q * world + owner, cy : cy + chunk_rows, cx : cx + chunk_cols],
+                                    send_values[hop, :, :],
+                                    coalesced_width=8,
+                                )
                             T.sched_barrier()
-                            for hop in T.unroll(world-1):
-                                owner=(rank+hop+1)%world
-                                remote=T.make_tensor_from_addr(peers[owner,3],(world,owned,BM,BN),dtype)
-                                T.copy(send_values[hop,:,:],remote[rank,q,cy:cy+chunk_rows,cx:cx+chunk_cols],coalesced_width=8)
-                        T.call_extern("void","__threadfence_system")
+                            for hop in T.unroll(world - 1):
+                                owner = (rank + hop + 1) % world
+                                remote = T.make_tensor_from_addr(peers[owner, 3], (world, owned, BM, BN), dtype)
+                                T.copy(
+                                    send_values[hop, :, :], remote[rank, q, cy : cy + chunk_rows, cx : cx + chunk_cols], coalesced_width=8
+                                )
+                        T.call_extern("void", "__threadfence_system")
                         T.sync_threads()
-                        if T.get_thread_binding()%64==0 and T.get_thread_binding()//64<world-1:
-                            peer=(rank+T.get_thread_binding()//64+1)%world
-                            T.signal_op(arrived[q,rank,part,0],epoch_value,"set",peer)
+                        if T.get_thread_binding() % 64 == 0 and T.get_thread_binding() // 64 < world - 1:
+                            peer = (rank + T.get_thread_binding() // 64 + 1) % world
+                            T.signal_op(arrived[q, rank, part, 0], epoch_value, "set", peer)
                         T.sync_threads()
-                        if T.get_thread_binding()%64==0 and T.get_thread_binding()//64<world-1:
-                            peer=(rank+T.get_thread_binding()//64+1)%world
-                            T.signal_wait_until(arrived[q,peer,part,0],"ge",epoch_value)
+                        if T.get_thread_binding() % 64 == 0 and T.get_thread_binding() // 64 < world - 1:
+                            peer = (rank + T.get_thread_binding() // 64 + 1) % world
+                            T.signal_wait_until(arrived[q, peer, part, 0], "ge", epoch_value)
                         T.sync_threads()
-                        T.call_extern("void","__builtin_amdgcn_fence",2,"")
-                        tile=q*world+rank;by=q//(N//BN);bx=q%(N//BN)
+                        T.call_extern("void", "__builtin_amdgcn_fence", 2, "")
+                        tile = q * world + rank
+                        by = q // (N // BN)
+                        bx = q % (N // BN)
                         for chunk in T.serial(chunks):
-                            cy=part*stripe_rows+chunk//(BN//chunk_cols)*chunk_rows
-                            cx=chunk%(BN//chunk_cols)*chunk_cols
+                            cy = part * stripe_rows + chunk // (BN // chunk_cols) * chunk_rows
+                            cx = chunk % (BN // chunk_cols) * chunk_cols
                             for peer in T.unroll(world):
-                                if peer==rank:
-                                    T.copy(partial[tile,cy:cy+chunk_rows,cx:cx+chunk_cols],values[peer,:,:],coalesced_width=8)
+                                if peer == rank:
+                                    T.copy(partial[tile, cy : cy + chunk_rows, cx : cx + chunk_cols], values[peer, :, :], coalesced_width=8)
                                 else:
-                                    T.copy(receive[peer,q,cy:cy+chunk_rows,cx:cx+chunk_cols],values[peer,:,:],coalesced_width=8)
+                                    T.copy(
+                                        receive[peer, q, cy : cy + chunk_rows, cx : cx + chunk_cols], values[peer, :, :], coalesced_width=8
+                                    )
                             T.sched_barrier()
                             T.clear(acc)
                             for peer in T.unroll(world):
-                                for i,j in T.Parallel(chunk_rows,chunk_cols):
-                                    acc[i,j]+=T.cast(values[peer,i,j],"float32")
-                            for i,j in T.Parallel(chunk_rows,chunk_cols):result[i,j]=T.cast(acc[i,j],dtype)
-                            output=T.make_tensor_from_addr(peers[rank,1],(M//world,N),dtype)
-                            T.copy(result,output[by*BM+cy:by*BM+cy+chunk_rows,bx*BN+cx:bx*BN+cx+chunk_cols],coalesced_width=8)
-                        T.call_extern("void","__threadfence_system")
+                                for i, j in T.Parallel(chunk_rows, chunk_cols):
+                                    acc[i, j] += T.cast(values[peer, i, j], "float32")
+                            for i, j in T.Parallel(chunk_rows, chunk_cols):
+                                result[i, j] = T.cast(acc[i, j], dtype)
+                            output = T.make_tensor_from_addr(peers[rank, 1], (M // world, N), dtype)
+                            T.copy(
+                                result,
+                                output[by * BM + cy : by * BM + cy + chunk_rows, bx * BN + cx : bx * BN + cx + chunk_cols],
+                                coalesced_width=8,
+                            )
+                        T.call_extern("void", "__threadfence_system")
                         T.sync_threads()
-                        if T.get_thread_binding()==0:
-                            T.signal_op(done[q,part,0],epoch_value,"set",rank)
+                        if T.get_thread_binding() == 0:
+                            T.signal_op(done[q, part, 0], epoch_value, "set", rank)
                         T.sync_threads()
                         # All waves have finished using this generation before advancing.
                         if T.get_thread_binding() == 0:
                             comm_completed[q, part] = epoch_value
+
     return fused
 
 
-def wait_for_owner_push_rs(M,N,tile_parts=2,world=8,BM=256,BN=256,BLOCKS=80):
-    tiles=(M//BM)*(N//BN)//world
+def wait_for_owner_push_rs(M, N, tile_parts=2, world=8, BM=256, BN=256, BLOCKS=80):
+    tiles = (M // BM) * (N // BN) // world
+
     @T.prim_func
-    def wait(done:T.Tensor((tiles,tile_parts,32),"uint64"),consumed:T.Tensor((tiles,tile_parts),"uint64")):
-        with T.Kernel(BLOCKS,threads=64) as block:
-            for turn in T.serial(T.ceildiv(tiles*tile_parts,BLOCKS)):
-                task=block+turn*BLOCKS
-                if task<tiles*tile_parts:
-                    if T.get_thread_binding()==0:
-                        tile=task//tile_parts;part=task%tile_parts
-                        expected = T.alloc_var("uint64", init=consumed[tile, part] + T.uint64(1))
-                        T.device_assert(expected != 0, no_stack_info=True)
-                        T.signal_wait_until(done[tile,part,0],"ge",expected)
-                        consumed[tile, part] = expected
+    def wait(done: T.Tensor((tiles, tile_parts, 32), "uint64"), consumed: T.Tensor((tiles, tile_parts), "uint64")):
+        with T.Kernel(BLOCKS, threads=64) as block:
+            for turn in T.serial(T.ceildiv(tiles * tile_parts, BLOCKS)):
+                task = block + turn * BLOCKS
+                if task < tiles * tile_parts and T.get_thread_binding() == 0:
+                    tile = task // tile_parts
+                    part = task % tile_parts
+                    expected = T.alloc_var("uint64", init=consumed[tile, part] + T.uint64(1))
+                    T.device_assert(expected != 0, no_stack_info=True)
+                    T.signal_wait_until(done[tile, part, 0], "ge", expected)
+                    consumed[tile, part] = expected
             T.sync_threads()
-            T.call_extern("void","__builtin_amdgcn_fence",2,"")
+            T.call_extern("void", "__builtin_amdgcn_fence", 2, "")
+
     return wait
 
 
@@ -449,22 +484,28 @@ def run():
             return torch.tensor([base + offset for base in bases], dtype=torch.uint64, device="cuda")
 
         # Column zero is reserved: partial lives in ordinary local GPU memory.
-        peers = torch.stack([
-            torch.zeros(world, dtype=torch.uint64, device="cuda"),
-            peer_addresses(output), peer_addresses(ready), peer_addresses(receive),
-        ], dim=1)
+        peers = torch.stack(
+            [
+                torch.zeros(world, dtype=torch.uint64, device="cuda"),
+                peer_addresses(output),
+                peer_addresses(ready),
+                peer_addresses(receive),
+            ],
+            dim=1,
+        )
         target = {"kind": "hcu", "mcpu": torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0], "dist_backend": "ipc"}
         kernel = tl.compile(
             persistent_gemm_owner_push_rs(
-                m, n, k, rank, compute_blocks=args.compute_blocks, world=world,
-                BM=BM, BN=BN, BK=BK, BLOCKS=BLOCKS),
+                m, n, k, rank, compute_blocks=args.compute_blocks, world=world, BM=BM, BN=BN, BK=BK, BLOCKS=BLOCKS
+            ),
             out_idx=[],
             target=target,
             pass_configs={tl.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True},
         )
         wait = tl.compile(
             wait_for_owner_push_rs(m, n, parts, world, BM=BM, BN=BN, BLOCKS=BLOCKS),
-            out_idx=[], target=target,
+            out_idx=[],
+            target=target,
         )
         kernel.initialize(arena)
         wait.initialize(arena)

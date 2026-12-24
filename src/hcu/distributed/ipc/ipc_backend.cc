@@ -14,7 +14,7 @@ namespace {
 
 class IpcDistributedBackend final : public HcuDistributedBackend {
 public:
-  ffi::String name() const final { return "ipc"; }
+  ffi::String Name() const final { return "ipc"; }
 
   std::string EmitRankExpr() const final {
     return "tl::distributed_get_rank()";

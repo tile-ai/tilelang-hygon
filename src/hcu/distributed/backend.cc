@@ -72,7 +72,7 @@ void RegisterHcuDistributedBackend(
   std::set<DistributedCapability> declared(capabilities.begin(),
                                            capabilities.end());
   const HcuDistributedBackend &backend = factory();
-  if (std::string(backend.name()) != name) {
+  if (std::string(backend.Name()) != name) {
     TVM_FFI_THROW(ValueError)
         << "Distributed backend factory name mismatch: " << name;
   }
@@ -200,14 +200,14 @@ const char *DistributedCapabilityName(DistributedCapability capability) {
 }
 
 bool HcuDistributedBackend::Supports(DistributedCapability capability) const {
-  return Lookup(std::string(name())).capabilities.count(capability) != 0;
+  return Lookup(std::string(Name())).capabilities.count(capability) != 0;
 }
 
 void RequireDistributedCapability(const HcuDistributedBackend &backend,
                                   DistributedCapability capability) {
   if (!backend.Supports(capability)) {
     TVM_FFI_THROW(ValueError)
-        << "HCU distributed backend " << backend.name() << " does not support "
+        << "HCU distributed backend " << backend.Name() << " does not support "
         << DistributedCapabilityName(capability);
   }
 }
@@ -286,7 +286,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            hcu::TargetHasHcuDistributedBackend)
       .def("tl.GetHcuDistributedBackendName",
            [](tvm::Target target) {
-             return hcu::GetHcuDistributedBackend(target).name();
+             return hcu::GetHcuDistributedBackend(target).Name();
            })
       .def("tl.HcuDistributedBackendSupportsRankWorldSize",
            [](tvm::Target target) {
