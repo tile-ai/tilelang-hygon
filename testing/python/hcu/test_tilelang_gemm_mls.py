@@ -1480,14 +1480,14 @@ def _torch_dtype(dtype: str):
 
 
 def _make_mixed_mls_input(shape, dtype: str, row_mul: int, col_mul: int):
-    rows = torch.arange(shape[0], device="cuda", dtype=torch.float32)[:, None]
-    cols = torch.arange(shape[1], device="cuda", dtype=torch.float32)[None, :]
+    rows = torch.arange(shape[0], device="cpu", dtype=torch.float32)[:, None]
+    cols = torch.arange(shape[1], device="cpu", dtype=torch.float32)[None, :]
     value = ((rows * row_mul + cols * col_mul) % 13 - 6) / 8.0
     if dtype == "float4_e2m1fn":
         logical = ((rows.to(torch.uint8) * row_mul + cols.to(torch.uint8) * col_mul) & 0x0F).to(torch.uint8)
-        return _pack_fp4_last_dim(logical), _fp4_e2m1fn_decode(logical.cpu())
+        return _pack_fp4_last_dim(logical).cuda(), _fp4_e2m1fn_decode(logical)
     tensor = value.to(_torch_dtype(dtype))
-    return tensor, tensor.cpu().to(torch.float32)
+    return tensor.cuda(), tensor.to(torch.float32)
 
 
 def run_gemm_mls_ds_read_format_b4(
