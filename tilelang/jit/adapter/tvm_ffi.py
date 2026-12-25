@@ -75,6 +75,8 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
     dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int, int]] | None = None
 
     _torch_npu_stream_exchange_installed: bool = False
+    distributed_requirements: dict | None = None
+    _distributed_initializer = None
 
     def _prepare_torch_device(self, device: torch.device) -> None:
         if device.type == "npu" and not self._torch_npu_stream_exchange_installed:
@@ -117,7 +119,6 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             self.ir_module = func_or_mod
 
         self.target = Target(determine_target(target))
-
         self.host_mod = host_mod
         self.device_mod = device_mod
         self.rt_mod = rt_mod
@@ -129,8 +130,63 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         self.kernel_global_source = self.device_kernel_source
         self.executable = None
         self._executable_lock = threading.Lock()
-
+        self._configure_distributed(device_kernel_source)
         self._post_init()
+
+    def _configure_distributed(self, source, library_path=None) -> None:
+        """Select the runtime once, before loading a cached library or building the launch callable."""
+        self.distributed_requirements = None
+        self._distributed_initializer = None
+        self._distributed_backend = str(self.target.attrs.get("dist_backend", "")) if self.target.kind.name == "hcu" else ""
+        if not self._distributed_backend:
+            return
+
+        from tilelang.distributed.metadata import load_library_requirements, requirements_for_target, validate_artifact_source
+
+        self._distributed_marked = validate_artifact_source(source, self.target)
+        self.distributed_requirements = (
+            requirements_for_target(self.target) if library_path is None else load_library_requirements(library_path, self.target)
+        )
+
+    def _post_init(self) -> None:
+        if self.distributed_requirements is not None:
+            from tilelang.distributed.host import DistributedMetadataInitializer
+
+            initializer = DistributedMetadataInitializer(self.distributed_requirements)
+            # An enabled target may also compile ordinary kernels. Older modules
+            # without a source marker expose only the initialization helper.
+            module = self.rt_mod if self.rt_mod is not None else self.executable
+            if self._distributed_marked or initializer.find_module(module) is not None:
+                self._distributed_initializer = initializer
+        super()._post_init()
+
+    def initialize_distributed_metadata(self, allocator, stream=None) -> bool:
+        """Bind the actual launch module, refreshing metadata only for a new generation."""
+        initializer = self._distributed_initializer
+        if initializer is None:
+            return False
+        from tilelang.distributed.host import tvm_hcu_stream
+        from tilelang.distributed.metadata import incompatible
+
+        if initializer.binding is not None:
+            module = initializer.binding.module
+        else:
+            if self.rt_mod is None and self.executable is None:
+                raise RuntimeError("Distributed metadata initialization requires a runtime module")
+            execution_module = self.executable if self.rt_mod is None else self._get_executable().jit()
+            module = initializer.find_module(execution_module)
+            if module is None:
+                raise incompatible("compiled kernel does not contain the common distributed initializer")
+        stream = self.get_current_stream_functor()() if stream is None else stream
+        with tvm_hcu_stream(allocator.device, stream):
+            return initializer.initialize(module, allocator, backend=self._distributed_backend)
+
+    @property
+    def backend_id(self) -> int | None:
+        """Read-only registry ID after the first successful runtime binding."""
+        initializer = self._distributed_initializer
+        binding = None if initializer is None else initializer.binding
+        return None if binding is None else binding.registration.backend_id
 
     def _make_executable(self) -> tvm.runtime.Executable:
         if self.rt_mod is None:
@@ -210,9 +266,24 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                         dynamic_symbolic_map[stride] = (1, i, j, stride_scale)
         return dynamic_symbolic_map
 
+    def _make_launch_getter(self) -> Callable[[], Callable]:
+        """Keep lazy executable creation and select the dispatch path once per adapter."""
+        get_executable = self._get_executable
+        initializer = self._distributed_initializer
+        if initializer is None:
+            return get_executable
+
+        backend = self._distributed_backend
+
+        def launch(*args):
+            return initializer.launch(get_executable(), *args, backend=backend)
+
+        return lambda: launch
+
     def _convert_torch_func(self) -> Callable[..., Any]:
+        get_executable = self._make_launch_getter()
         if getattr(self, "_ffi_callee_allocated_output_abi", False):
-            return self._convert_ffi_callee_allocated_output_func()
+            return self._convert_ffi_callee_allocated_output_func(get_executable)
 
         current_device_functor = None
 
@@ -337,7 +408,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
             if out_device is not None:
                 self._prepare_torch_device(out_device)
-            executable = self._get_executable()
+            executable = get_executable()
             executable(*tensor_list)
 
             # Return outputs in the requested form
@@ -347,7 +418,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
 
         return func
 
-    def _convert_ffi_callee_allocated_output_func(self) -> Callable[..., Any]:
+    def _convert_ffi_callee_allocated_output_func(self, get_executable) -> Callable[..., Any]:
         """Create a Torch callable whose outputs are allocated by TVM-FFI."""
         current_device_functor = None
         expected_inputs = len(self.params) - len(self.result_idx)
@@ -378,7 +449,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 # a zero-element anchor solely for that allocator/device state.
                 allocator_anchor = torch.empty(0, device=device)
 
-            result = self._get_executable()(*inputs, allocator_anchor)
+            result = get_executable()(*inputs, allocator_anchor)
             if len(self.result_idx) == 1:
                 return result
             return list(result)
@@ -420,6 +491,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         adapter.target = Target(determine_target(target))
 
         adapter.verbose = verbose
+        adapter._configure_distributed(device_kernel_source, kernel_lib_path)
         adapter.libpath = kernel_lib_path
         adapter.kernel_global_source = device_kernel_source.text
         adapter.rt_mod = None
