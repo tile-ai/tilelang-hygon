@@ -485,7 +485,7 @@ def test_int8_s_barrier_rolled_pairs(ic, kh, dual):
 
 
 def test_int8_s_barrier_consumer_parameter_mapping():
-    """Check every OC in both four-wave consumer groups, including the second K tile."""
+    """Check every OC in both consumer groups, including the second K tile."""
     if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0] != "gfx946":
         pytest.skip("requires gfx946 hardware or model")
     from perf.convolution.conv_int8 import conv_int8_bias_relu
@@ -689,7 +689,7 @@ def test_int8_p1a_tail_n256_auto_gate(m, oc, grid, steps, requantize, tail_n, ex
 @pytest.mark.parametrize(
     "shape,ks,grid,requantize,overrides,exp_mode,exp_tb,exp_m,exp_n,exp_grid,exp_tiles",
     [
-        # 1) Exact wave multiple (12x8=96): TO-only with adaptive dual-die layout
+        # 1) Exact wave multiple (12x8=96): TO-only with adaptive layout
         ((12, 16, 16, 256, 2048), 1, 96, False, {}, "TO-only", False, 128, None, 96, 0),
         # 2) Two-Level small rem=4 (20x5=96+4): picks 64x128 (8x -> 32 tiles)
         ((32, 16, 10, 128, 1280), 3, 96, False, {}, "Two-Level", True, 64, 128, 96, 32),

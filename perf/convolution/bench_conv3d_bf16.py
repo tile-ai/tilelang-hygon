@@ -1,17 +1,10 @@
-#!/usr/bin/env python3
-"""Run or summarize BF16 Conv3d cases."""
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+"""Benchmark HCU BF16 Conv3d cases."""
 
 import argparse
 
-from perf.convolution.pmd_utils import compute_perf, parse_pmd_stats
-
-
 SHAPES = (256, 784, 3136, 4096, 12544)
-SMALL_VARIANTS = ('mmac64', 'mmac96', 'mmac32', 'valu32', 'valu16',
-                  'mmac32w1', 'mmac32w1k64', 'mmac32w2k64', 'mmac32w4k64',
-                  'pack2k64')
-CU_COUNTS = (48, 96)
-CLOCK_GHZ = 1.5
 OUT_CHANNELS = 1152
 REDUCTION_SIZE = 1536
 VARIANTS = {
@@ -21,54 +14,17 @@ VARIANTS = {
 }
 
 
-def summarize(parser, run_dir, dispatch, rows, num_cus):
-    stats = parse_pmd_stats(run_dir, num_cus=num_cus, clock_ghz=CLOCK_GHZ)
-    if not stats:
-        parser.error(f"no dispatch statistics under {run_dir}/m5out/0")
-    if dispatch is None:
-        if len(stats) != 1:
-            available = ", ".join(str(entry["dispatch"]) for entry in stats)
-            parser.error(f"select the main kernel with --dispatch; found: {available}")
-        main = stats[0]
-    else:
-        main = next((entry for entry in stats if entry["dispatch"] == dispatch), None)
-        if main is None:
-            parser.error(f"dispatch {dispatch} not found under {run_dir}")
-
-    print(f"Dispatch {main['dispatch']} | M={rows}")
-    if main.get('wave_timing_valid') and 0 < main['body_us'] <= main['total_us']:
-        outside = main['total_us'] - main['body_us']
-        print(f"outside_wave_us={outside:.3f}  outside_wave_pct={100 * outside / main['total_us']:.2f}%")
-    else:
-        print("outside_wave_us=N/A  outside_wave_pct=N/A")
-    for metric in ("total_us", "body_us"):
-        latency = main[metric]
-        if latency <= 0:
-            parser.error(f"dispatch {main['dispatch']} has no positive {metric}")
-        tflops, eff_pct, _ = compute_perf(
-            rows, OUT_CHANNELS, REDUCTION_SIZE, latency, num_cus=num_cus, clock_ghz=CLOCK_GHZ
-        )
-        print(f"{metric}={latency:.2f} us  {tflops:.2f} TFLOP/s  {eff_pct:.2f}% peak")
-    print(
-        f"lds_conf={main['lds_conf']} tcc_misses={main['tcc_misses']} "
-        f"die_link_requests={main['die_link_requests']}"
-    )
-    print(
-        f"CU00 SIMD0: vector_or_matrix={main['mmac_pct']:.1f}% salu={main['salu_pct']:.1f}% "
-        f"lgkm={main['lgkm_pct']:.1f}% barrier={main['bar_pct']:.1f}%"
-    )
-
-
-def run_shapes(shapes, variant, num_cus):
+def run_shapes(shapes, variant, num_cus, warmup, repeat):
     import torch
     import torch.nn.functional as F
 
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
-    if arch != "gfx946" or props.multi_processor_count != num_cus:
-        raise SystemExit(f"expected gfx946 with {num_cus} CUs, got {props}")
-
     from perf.convolution.conv3d_bf16_api import conv3d_bf16
+
+    if not torch.cuda.is_available():
+        raise SystemExit("BF16 Conv3d benchmark requires a CUDA/HIP device")
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if num_cus is None:
+        num_cus = props.multi_processor_count
 
     torch.manual_seed(42)
     schedule = dict(block_N=128, block_K=64, num_stages=2, **VARIANTS[variant]) if variant in VARIANTS else {}
@@ -89,18 +45,12 @@ def run_shapes(shapes, variant, num_cus):
         b = b_cpu.cuda()
 
         print(f"\n--- Launching {num_cus} CUs M={rows} variant={variant} {schedule} ---", flush=True)
-        if variant in SMALL_VARIANTS:
-            from perf.convolution.conv3d_small_m import compile_small_m
-
-            kernel = compile_small_m(variant)
-            out = kernel(x.flatten(1), w.flatten(1), b).view(rows, OUT_CHANNELS, 1, 1, 1)
-        else:
-            out = conv3d_bf16(
-                x, w, b,
-                stride=(2, 16, 16), padding=0, dilation=1,
-                num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
-                **schedule,
-            )
+        out = conv3d_bf16(
+            x, w, b,
+            stride=(2, 16, 16), padding=0, dilation=1,
+            num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+            **schedule,
+        )
         torch.cuda.synchronize()
         out_cpu = out.cpu().float()
 
@@ -108,9 +58,33 @@ def run_shapes(shapes, variant, num_cus):
         diff_fp32 = (out_cpu - ref_fp32).abs().max().item()
         rel_err = ((out_cpu - ref_fp32).abs() / ref_fp32.abs().clamp(min=1.0)).max().item()
         ok = (diff_bf16 <= 0.5) and (rel_err <= 2e-2)
+        timing = ""
+        if repeat > 0:
+            for _ in range(warmup):
+                conv3d_bf16(
+                    x, w, b,
+                    stride=(2, 16, 16), padding=0, dilation=1,
+                    num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+                    **schedule,
+                )
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(repeat):
+                conv3d_bf16(
+                    x, w, b,
+                    stride=(2, 16, 16), padding=0, dilation=1,
+                    num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+                    **schedule,
+                )
+            end.record()
+            torch.cuda.synchronize()
+            avg_us = start.elapsed_time(end) * 1e3 / repeat
+            tflops = (2.0 * rows * OUT_CHANNELS * REDUCTION_SIZE) / (avg_us * 1e-6) / 1e12
+            timing = f" latency={avg_us:.2f} us throughput={tflops:.2f} TFLOP/s"
         print(
             f"[{'PASS' if ok else 'FAIL'}] {num_cus} CUs M={rows:5d} shape={tuple(out.shape)} "
-            f"vs_bf16_max={diff_bf16:.6f} vs_fp32_max={diff_fp32:.6f} rel_max={rel_err:.5f}",
+            f"vs_bf16_max={diff_bf16:.6f} vs_fp32_max={diff_fp32:.6f} rel_max={rel_err:.5f}{timing}",
             flush=True,
         )
         if not ok:
@@ -121,31 +95,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--m", type=int, choices=SHAPES, help="one M instead of all five")
     parser.add_argument(
-        "--variant", choices=("auto", *VARIANTS, *SMALL_VARIANTS), default="auto",
-        help="a/b/b-noswizzle require M=12544; mmac/valu/pack variants require M=256",
+        "--variant", choices=("auto", *VARIANTS), default="auto",
+        help="manual variants (a/b/b-noswizzle) require M=12544",
     )
-    parser.add_argument("--num-cus", type=int, choices=CU_COUNTS, default=96)
-    parser.add_argument("--stats-dir", help="read the run directory containing m5out instead of launching")
-    parser.add_argument("--dispatch", type=int, help="main kernel dispatch ID for --stats-dir")
+    parser.add_argument("--num-cus", type=int, default=None, help="persistent CTA count (default: device CU count)")
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--repeat", type=int, default=20)
     args = parser.parse_args()
 
     rows = args.m
-    if args.variant in SMALL_VARIANTS:
-        if rows not in (None, 256):
-            parser.error("small variants require M=256")
-        rows = 256
-    elif args.variant != "auto":
+    if args.variant != "auto":
         if rows not in (None, 12544):
             parser.error("manual variants require M=12544")
         rows = 12544
-    if args.stats_dir is not None:
-        if rows is None:
-            parser.error("--stats-dir requires --m or a manual --variant")
-        summarize(parser, args.stats_dir, args.dispatch, rows, args.num_cus)
-    else:
-        if args.dispatch is not None:
-            parser.error("--dispatch requires --stats-dir")
-        run_shapes(SHAPES if rows is None else (rows,), args.variant, args.num_cus)
+    run_shapes(SHAPES if rows is None else (rows,), args.variant, args.num_cus, args.warmup, args.repeat)
 
 
 if __name__ == "__main__":

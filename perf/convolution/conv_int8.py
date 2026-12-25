@@ -413,13 +413,7 @@ _INT8_TAIL_N256_MIN_STEPS_INT8 = 12
 
 
 def _int8_allow_auto_tail_n256(steps, requantize=False):
-    """Gate automatic 2x (tail_n=256) fallback by K-reduction depth.
-
-    Unlike 4x (128x128) tail balancing, 2x (128x256) halves A loads and MMACs
-    while keeping full 32 KiB B loads per K-step and duplicating the tail loop.
-    The 2x tail path is enabled only when the reduction is deep enough to amortize
-    its additional transition and instruction-cache cost.
-    """
+    """Gate automatic 2x (tail_n=256) fallback by K-reduction depth."""
     if steps is None:
         return True
     min_steps = _INT8_TAIL_N256_MIN_STEPS_INT8 if requantize else _INT8_TAIL_N256_MIN_STEPS_FP16
@@ -451,13 +445,7 @@ def select_int8_auto_schedule(
     tail_balance_n: int | None = None,
     use_adaptive_dual_die_layout: bool | None = None,
 ):
-    """Select an automatic HyTiS-style schedule for INT8 WASP convolution.
-
-    Returns a dictionary with resolved kernel scheduling options plus metadata:
-      - mode: 'TO-only', 'Two-Level', or 'LO-only'
-      - use_adaptive_dual_die_layout, use_tail_balance, tail_balance_m, tail_balance_n
-      - layout_kind, layout_group, tail_tiles, effective_tail_n, full_waves, total_blocks, grid_size
-    """
+    """Select an automatic schedule for INT8 WASP convolution."""
     padding, oh, ow = _int8_geometry(N, H, W, IC, OC, kernel_size, stride, dilation, padding)
     m = N * oh * ow
     channel_tiles = tl.cdiv(IC, block_K)
@@ -507,12 +495,7 @@ def select_int8_auto_schedule(
             "steps": steps,
         }
 
-    # Evaluate tail tiers in priority order:
-    #   1) 64x128 (8x fine split) when rem fits in num_persistent_blocks
-    #   2) 128x128 (4x fine split) when rem fits in num_persistent_blocks
-    #   3) 128x256 (2x M-split) when rem fits and K-depth meets the empirical gate
-    # In LO-only mode (total_blocks < num_persistent_blocks), full_waves == 0 and
-    # all tiles are dispatched as fine tiles on up to num_persistent_blocks CTAs.
+    # Try tail tiers: 64x128 (8x), 128x128 (4x), then 128x256 (2x).
     is_lo_only = total_blocks < num_persistent_blocks
     grid_cap = num_persistent_blocks
     full_waves = 0 if is_lo_only else total_blocks // grid_cap
@@ -559,7 +542,6 @@ def select_int8_auto_schedule(
     tier_candidates = []
     for cand_n in n_candidates:
         for cand_m in m_candidates:
-            # Avoid 64x256 unless explicitly requested by caller.
             if cand_n == 256 and cand_m == 64 and tail_balance_m is None:
                 continue
             tier_candidates.append((cand_m, cand_n))
@@ -609,7 +591,6 @@ def select_int8_auto_schedule(
             steps=steps,
             requantize=requantize,
         )
-        # In LO-only mode, splitting only pays off if it expands parallelism beyond total_blocks.
         if count and (not is_lo_only or count > total_blocks):
             return {
                 "mode": "LO-only" if is_lo_only else "Two-Level",
@@ -627,7 +608,6 @@ def select_int8_auto_schedule(
                 "steps": steps,
             }
 
-    # No fine tail tier fits (e.g. rem > grid_cap // 2 or shallow K for 2x): fall back to TO-only.
     grid_size = min(num_persistent_blocks, total_blocks)
     use_dual = resolved_adaptive and group_oc_tiles_on_die and grid_size >= 2 and grid_size % 2 == 0
     layout_kind, layout_group = (
@@ -678,12 +658,7 @@ def _resolve_int8_tail_plan(
     steps=None,
     requantize=False,
 ):
-    """Resolve (tail_rects, tail_tiles, effective_tail_n).
-
-    When tail_n is None and allow_irregular is True, try 128-wide fine tiles first
-    and fall back to 256-wide (2x M-split) tiles when 128-wide overflows grid_size
-    and the K-reduction depth meets the auto-gate threshold.
-    """
+    """Resolve (tail_rects, tail_tiles, effective_tail_n) for fine tail tiles."""
     if tail_n is not None:
         candidates = (tail_n,)
     elif allow_irregular and _int8_allow_auto_tail_n256(steps, requantize):
@@ -803,7 +778,7 @@ def _select_int8_dual_die_layout(
     steps=None,
     requantize=False,
 ):
-    """Select the minimum per-die semi-perimeter tile layout (row / group_m / group_n)."""
+    """Select the minimum semi-perimeter tile layout (row / group_m / group_n)."""
     total_blocks = m_blocks * n_blocks
     if not dual_die or total_blocks <= 1 or n_blocks <= 1 or m_blocks <= 1:
         return "row", 1
@@ -891,7 +866,6 @@ def _int8_decode_tail_mn(tail_id, tail_rects, tail_m, tail_n=128):
         elif is_int:
             local = tail_id - offset if tail_id >= offset else 0
         else:
-            # Keep local non-negative to avoid signed negative-immediate s_cmpk_lt_i32 in PMD.
             local = T.if_then_else(tail_id >= offset, tail_id - offset, 0)
         cur_m = m0 + local // rn * tail_m
         cur_n = n0 + local % rn * tail_n
@@ -908,22 +882,18 @@ def _int8_decode_tail_mn(tail_id, tail_rects, tail_m, tail_n=128):
 
 
 def _int8_tail_group_width(tail_rects, tail_tiles, default_tail_n_blocks, grid_size):
-    """Choose the OC-grouping width for _int8_grouped_tail_id while preserving dual-die balance."""
+    """Choose the OC-grouping width for _int8_grouped_tail_id."""
     if not tail_rects or tail_tiles <= 1:
         return 0
     if len(tail_rects) == 1:
         rn = tail_rects[0][3]
         if rn <= 1:
             return 0
-        # Preserve legacy grouping whenever the tail has >= 2 rows (or full-width divisible case)
-        # so both dies get work. For a single-row partial rect (rm == 1, tail_tiles == rn),
-        # grouping by rn would push all active tiles onto Die 0; fall back to raw alternating IDs.
         if tail_tiles >= 2 * rn and grid_size >= 2 * rn:
             return rn
         if default_tail_n_blocks == rn and tail_tiles > rn:
             return rn
         return 0
-    # Multi-rectangle tail: group only if every rect shares the same rn and fits both dies.
     rn0 = tail_rects[0][3]
     if rn0 > 1 and all(r[3] == rn0 for r in tail_rects) and tail_tiles >= 2 * rn0 and grid_size >= 2 * rn0:
         return rn0
@@ -1060,8 +1030,6 @@ def conv_int8_bias_relu(
     tail_m_parts = block_M // tail_balance_m
     tail_half_m = tail_balance_m // 2
     if use_adaptive_dual_die_layout:
-        # Support LO-only (total_blocks < num_persistent_blocks) by evaluating fine tail
-        # rectangles against num_persistent_blocks CTAs when full_waves == 0.
         lo_only_eligible = use_tail_balance and total_blocks < num_persistent_blocks
         if lo_only_eligible:
             lo_rects, lo_tiles, lo_eff_n = _resolve_int8_tail_plan(
@@ -1370,7 +1338,6 @@ def conv_int8_bias_relu(
             load_weight(B_filter, b_shared, n_start, channel, sample, slot, phase, first_ping)
         if dual_producer:
             if rendezvous:
-                # C0 uses A0 first, and both consumers use B before C1 uses A1.
                 T.sched_barrier(0)
                 T.sync_warp()
                 T.sched_barrier(0)
@@ -1399,12 +1366,9 @@ def conv_int8_bias_relu(
         issue_b,
     ):
         for dc in T.unroll(channel_count):
-            # The TLS sample index must remain an immediate.
             for sample in T.unroll(samples):
                 offset = dc * samples + sample
                 step = channel * samples + offset
-                # Use the logical step within this tile, independent of K rotation.
-                # T.unroll indices are symbolic here. Keep both predicates as expressions.
                 rendezvous = step > 1 and step % 2 == 1
                 first_ping = step == 0
                 issue_stage(
@@ -1428,7 +1392,6 @@ def conv_int8_bias_relu(
     def produce_s_barrier(A, B_filter, a0_shared, a1_shared, b_shared, m_start, n_start, block_id, k_base, issue_a, issue_b):
         first_channel = block_id // n_blocks % stagger_groups * 2 if stagger_groups > 1 else 0
         if use_matrix_load_filter:
-            # Advance two channels at a time to keep the unrolled tap parity fixed.
             if channel_pairs >= 1:
                 for pair in T.Serial(0, channel_pairs, annotations={"tl.hcu_loop_unroll_disable": True}):
                     load_channel = 2 * pair + first_channel
@@ -1466,8 +1429,6 @@ def conv_int8_bias_relu(
                     issue_b,
                 )
         else:
-            # A0, A1 and B each carry TLS descriptor state. Keep a single
-            # channel body to avoid retaining separate descriptor copies.
             for channel in T.Serial(channel_tiles, annotations={"tl.hcu_loop_unroll_disable": True}):
                 load_channel = channel
                 if stagger_groups > 1:
@@ -1726,7 +1687,6 @@ def conv_int8_bias_relu(
                 n_start = tn * block_N
                 if not fixed_n_tile:
                     prefetch_parameters(WeightScale, Bias, scale_shard, bias_shard, n_start)
-                # Carry both the LDS slot and its phase across output tiles.
                 k_base = (block_iter * (steps & 3)) & 3
                 if use_s_barrier:
                     consume_s_barrier(a_shared, b_shared, accum, a, b, a_pong, b_pong, free, ready, second_consumer, k_base)
@@ -1768,8 +1728,6 @@ def conv_int8_bias_relu(
             if use_adaptive_dual_die_layout:
                 block_id = _int8_logical_cta_id(raw_block_id, grid_size, use_die_contiguous_cta)
             else:
-                # Raw ID parity selects the die. Give each die's consecutive
-                # groups of n_blocks CTAs all OC tiles of one M tile.
                 block_id = (
                     (raw_block_id // (2 * n_blocks) * 2 + raw_block_id % 2) * n_blocks + raw_block_id // 2 % n_blocks
                     if group_main_oc_on_die
@@ -1868,11 +1826,9 @@ def conv_int8_bias_relu(
                             for channel in T.Serial(channel_tiles, annotations={"tl.hcu_loop_unroll_disable": True}):
                                 load_channel = channel
                                 if stagger_groups > 1:
-                                    # Retain the odd K tail in the same producer loop and descriptor state.
                                     shifted = channel // 2 + (tm if use_adaptive_dual_die_layout else block_id // n_blocks) % stagger_groups
                                     load_pair = T.if_then_else(shifted >= channel_pairs, shifted - channel_pairs, shifted)
                                     load_channel = T.if_then_else(channel < channel_pairs * 2, load_pair * 2 + channel % 2, channel)
-                                # Keep sample immediates visible to the TLS lowering.
                                 for sample in T.unroll(samples):
                                     issue_stage(
                                         A,

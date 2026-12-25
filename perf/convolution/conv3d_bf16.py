@@ -1,12 +1,13 @@
-#!/usr/bin/env python3
-"""BF16 Conv3d with a zero-copy matrix fast path and a general fallback."""
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+"""HCU BF16 Conv3d kernels and scheduling helpers."""
 
-from functools import lru_cache
-from typing import Optional, Tuple, Union
+import math
+from typing import Tuple, Union
 
-import torch
 import tilelang as tl
 import tilelang.hcu.language as T
+import tilelang.language as tl_lang
 
 from perf.convolution.conv_wasp import (
     A_FREE_PING as _BASE_A_FREE_PING,
@@ -23,11 +24,6 @@ from perf.convolution.conv_wasp import (
     B_READY_PONG as _BASE_B_READY_PONG,
     CONV_WASP_PASS_CONFIGS,
     CONV_WASP_SOURCE,
-)
-from perf.convolution.conv3d_schedule import (
-    _map_tile_id_tir,
-    _plan_tail_balance,
-    _select_adaptive_tile_layout,
 )
 from perf.gemm.gemm_wasp import (
     MLS_CONSUMER_MAX_NREG_3BR,
@@ -194,6 +190,25 @@ def _triple(v: Union[int, Tuple[int, int, int]]) -> Tuple[int, int, int]:
     return tuple(v)
 
 
+def conv3d_out_shape(
+    D: int,
+    H: int,
+    W: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+) -> Tuple[int, int, int]:
+    kd, kh, kw = kernel_size
+    sd, sh, sw = stride
+    pd, ph, pw = padding
+    dd, dh, dw = dilation
+    od = (D + 2 * pd - dd * (kd - 1) - 1) // sd + 1
+    oh = (H + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    ow = (W + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    return od, oh, ow
+
+
 def is_zerocopy_patchembed(
     D: int,
     H: int,
@@ -209,6 +224,102 @@ def is_zerocopy_patchembed(
         and padding == (0, 0, 0)
         and dilation == (1, 1, 1)
     )
+
+
+def _map_tile_id_py(tid, m_tiles, n_tiles, layout_kind, group_size):
+    if layout_kind == "row":
+        return tid // n_tiles, tid % n_tiles
+    if layout_kind == "group_m":
+        group_tiles = group_size * n_tiles
+        gid = tid // group_tiles
+        in_g = tid % group_tiles
+        first_m = gid * group_size
+        cur_gm = min(group_size, m_tiles - first_m)
+        return first_m + in_g % cur_gm, in_g // cur_gm
+    group_tiles = group_size * m_tiles
+    gid = tid // group_tiles
+    in_g = tid % group_tiles
+    first_n = gid * group_size
+    cur_gn = min(group_size, n_tiles - first_n)
+    return in_g // cur_gn, first_n + in_g % cur_gn
+
+
+def _map_tile_id_tir(tid, m_tiles, n_tiles, layout_kind, group_size):
+    if layout_kind == "row":
+        return tid // n_tiles, tid % n_tiles
+    if layout_kind == "group_m":
+        group_tiles = group_size * n_tiles
+        gid = tid // group_tiles
+        in_g = tid % group_tiles
+        first_m = gid * group_size
+        cur_gm = T.min(group_size, m_tiles - first_m)
+        return first_m + in_g % cur_gm, in_g // cur_gm
+    group_tiles = group_size * m_tiles
+    gid = tid // group_tiles
+    in_g = tid % group_tiles
+    first_n = gid * group_size
+    cur_gn = T.min(group_size, n_tiles - first_n)
+    return in_g // cur_gn, first_n + in_g % cur_gn
+
+
+def _select_adaptive_tile_layout(m_tiles, n_tiles, grid_x, full_m, full_n, active_tiles):
+    if m_tiles <= 1 or n_tiles <= 1 or active_tiles <= grid_x:
+        return "row", 1
+    candidates = [("row", 1)]
+    s_gm_f = math.sqrt(grid_x * full_n / full_m)
+    for s in {max(1, min(m_tiles, math.floor(s_gm_f))), max(1, min(m_tiles, math.ceil(s_gm_f)))}:
+        candidates.append(("group_m", s))
+    s_gn_f = math.sqrt(grid_x * full_m / full_n)
+    for s in {max(1, min(n_tiles, math.floor(s_gn_f))), max(1, min(n_tiles, math.ceil(s_gn_f)))}:
+        candidates.append(("group_n", s))
+
+    best = ("row", 1)
+    best_vol = None
+    for kind, gs in candidates:
+        vol = 0
+        for wave_start in range(0, active_tiles, grid_x):
+            ms, ns = set(), set()
+            for tid in range(wave_start, min(wave_start + grid_x, active_tiles)):
+                tm, tn = _map_tile_id_py(tid, m_tiles, n_tiles, kind, gs)
+                ms.add(tm)
+                ns.add(tn)
+            vol += len(ms) * full_m + len(ns) * full_n
+        if best_vol is None or vol < best_vol:
+            best_vol = vol
+            best = (kind, gs)
+    return best
+
+
+def _plan_tail_balance(
+    total_blocks, num_persistent_blocks, block_M, block_N, use_tail_balance, num_stages, allow_m64=True
+):
+    """Plan a two-level or tail-only split for a partial persistent round."""
+    if not (use_tail_balance and num_stages in (2, 4) and block_M == 256 and block_N in (128, 256)):
+        return None
+    n1_waves, rem_tiles = divmod(total_blocks, num_persistent_blocks)
+    if rem_tiles == 0:
+        return None
+    candidates = ((64, 128), (128, 128)) if allow_m64 else ((128, 128),)
+    for l2_block_m, l2_block_n in candidates:
+        if block_M % l2_block_m != 0 or block_N % l2_block_n != 0:
+            continue
+        sub_m, sub_n = block_M // l2_block_m, block_N // l2_block_n
+        factor = sub_m * sub_n
+        if factor > 1 and rem_tiles * factor <= num_persistent_blocks:
+            return dict(
+                n1_waves=n1_waves,
+                n1_tiles=n1_waves * num_persistent_blocks,
+                rem_tiles=rem_tiles,
+                l2_block_m=l2_block_m,
+                l2_half_m=l2_block_m // 2,
+                l2_block_n=l2_block_n,
+                sub_m=sub_m,
+                sub_n=sub_n,
+                factor=factor,
+                n2_tiles=rem_tiles * factor,
+                lo_only=(n1_waves == 0),
+            )
+    return None
 
 
 @tl.jit(
@@ -240,7 +351,7 @@ def gemm_bf16_wasp_bias(
     if num_persistent_blocks <= 0:
         raise ValueError("num_persistent_blocks must be positive")
     if num_stages * (block_M + block_N) * block_K * 2 > 131072:
-        raise ValueError("BF16 WASP LDS footprint exceeds 128 KiB")
+        raise ValueError("BF16 WASP shared memory footprint exceeds limit")
 
     threads = 768
     num_producer_waves = 4
@@ -352,6 +463,7 @@ def gemm_bf16_wasp_bias(
                 producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, pair * 2 + 1, phase_base, True)
         if steps % 2:
             producer_step(A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, steps - 1, phase_base, False)
+
     @T.macro
     def read_slot(a_shared, b_shared, a_frag, b_frag, slot, phase, a_free, a_ready, weight_first):
         if weight_first:
@@ -622,6 +734,211 @@ def gemm_bf16_wasp_bias(
     return _gemm_bf16_wasp.with_attr("global_symbol", "_gemm_bf16_wasp_s_barrier")
 
 
+def _make_general_conv3d_prim_func(
+    N: int,
+    IC: int,
+    D: int,
+    H: int,
+    W: int,
+    OC: int,
+    kernel_size: Tuple[int, int, int],
+    stride: Tuple[int, int, int],
+    padding: Tuple[int, int, int],
+    dilation: Tuple[int, int, int],
+    has_bias: bool = True,
+    block_M: int = 128,
+    block_N: int = 128,
+    block_K: int = 64,
+    threads: int = 512,
+    k_pack: int = 2,
+    swizzle_panel: int = 8,
+    double_lds: bool = True,
+):
+    KD, KH, KW = kernel_size
+    SD, SH, SW = stride
+    PD, PH, PW = padding
+    DD, DH, DW = dilation
+    OD, OH, OW = conv3d_out_shape(D, H, W, kernel_size, stride, padding, dilation)
+
+    M = N * OD * OH * OW
+    K = IC * KD * KH * KW
+    OD_OH_OW = OD * OH * OW
+    OH_OW = OH * OW
+    KD_KH_KW = KD * KH * KW
+    KH_KW = KH * KW
+
+    total_k_tiles = (K + block_K - 1) // block_K
+    dtype = "bfloat16"
+    accum_dtype = "float32"
+
+    @tl_lang.macro
+    def load_a_tile(X, dst, by, k_tile_idx):
+        for i, j in tl_lang.Parallel(block_M, block_K):
+            m = by * block_M + i
+            k = k_tile_idx * block_K + j
+            n_idx = m // OD_OH_OW
+            m_rem = m % OD_OH_OW
+            od_idx = m_rem // OH_OW
+            m_rem2 = m_rem % OH_OW
+            oh_idx = m_rem2 // OW
+            ow_idx = m_rem2 % OW
+
+            ci_idx = k // KD_KH_KW
+            k_rem = k % KD_KH_KW
+            kd_idx = k_rem // KH_KW
+            k_rem2 = k_rem % KH_KW
+            kh_idx = k_rem2 // KW
+            kw_idx = k_rem2 % KW
+
+            id_idx = od_idx * SD - PD + kd_idx * DD
+            ih_idx = oh_idx * SH - PH + kh_idx * DH
+            iw_idx = ow_idx * SW - PW + kw_idx * DW
+
+            in_bounds = (
+                (m < M)
+                and (k < K)
+                and (id_idx >= 0)
+                and (id_idx < D)
+                and (ih_idx >= 0)
+                and (ih_idx < H)
+                and (iw_idx >= 0)
+                and (iw_idx < W)
+            )
+            dst[i, j] = tl_lang.if_then_else(
+                in_bounds,
+                X[n_idx, ci_idx, id_idx, ih_idx, iw_idx],
+                tl_lang.cast(0, dtype),
+            )
+
+    @tl_lang.macro
+    def load_b_tile(W_flat, dst, bx, k_tile_idx):
+        tl_lang.copy(W_flat[bx * block_N, k_tile_idx * block_K], dst, coalesced_width=8)
+
+    @tl_lang.macro
+    def run_k_loop_double_lds(X, W_flat, C_local, bx, by, k_start, k_len):
+        A_s0 = tl_lang.alloc_shared((block_M, block_K), dtype)
+        A_s1 = tl_lang.alloc_shared((block_M, block_K), dtype)
+        B_s0 = tl_lang.alloc_shared((block_N, block_K), dtype)
+        B_s1 = tl_lang.alloc_shared((block_N, block_K), dtype)
+        A_reg = tl_lang.alloc_fragment((block_M, block_K), dtype)
+        B_reg = tl_lang.alloc_fragment((block_N, block_K), dtype)
+
+        if k_len > 0:
+            load_a_tile(X, A_s0, by, k_start)
+            load_b_tile(W_flat, B_s0, bx, k_start)
+            tl_lang.sync_threads()
+
+            for ko in tl_lang.serial(k_len - 1):
+                load_a_tile(X, A_reg, by, k_start + ko + 1)
+                load_b_tile(W_flat, B_reg, bx, k_start + ko + 1)
+                tl_lang.sched_barrier()
+                if (ko & 1) == 0:
+                    tl_lang.gemm(A_s0, B_s0, C_local, k_pack=k_pack, transpose_B=True)
+                    tl_lang.sched_barrier()
+                    tl_lang.copy(A_reg, A_s1)
+                    tl_lang.copy(B_reg, B_s1)
+                else:
+                    tl_lang.gemm(A_s1, B_s1, C_local, k_pack=k_pack, transpose_B=True)
+                    tl_lang.sched_barrier()
+                    tl_lang.copy(A_reg, A_s0)
+                    tl_lang.copy(B_reg, B_s0)
+                tl_lang.sync_threads()
+
+            if ((k_len - 1) & 1) == 0:
+                tl_lang.gemm(A_s0, B_s0, C_local, k_pack=k_pack, transpose_B=True)
+            else:
+                tl_lang.gemm(A_s1, B_s1, C_local, k_pack=k_pack, transpose_B=True)
+
+    @tl_lang.macro
+    def run_k_loop_single_lds(X, W_flat, C_local, bx, by, k_start, k_len):
+        A_s = tl_lang.alloc_shared((block_M, block_K), dtype)
+        B_s = tl_lang.alloc_shared((block_N, block_K), dtype)
+        A_reg = tl_lang.alloc_fragment((block_M, block_K), dtype)
+        B_reg = tl_lang.alloc_fragment((block_N, block_K), dtype)
+
+        if k_len > 0:
+            load_a_tile(X, A_s, by, k_start)
+            load_b_tile(W_flat, B_s, bx, k_start)
+            tl_lang.sync_threads()
+
+            for ko in tl_lang.serial(k_len - 1):
+                load_a_tile(X, A_reg, by, k_start + ko + 1)
+                load_b_tile(W_flat, B_reg, bx, k_start + ko + 1)
+                tl_lang.sched_barrier()
+                tl_lang.gemm(A_s, B_s, C_local, k_pack=k_pack, transpose_B=True)
+                tl_lang.sync_threads()
+                tl_lang.copy(A_reg, A_s)
+                tl_lang.copy(B_reg, B_s)
+                tl_lang.sync_threads()
+
+            tl_lang.gemm(A_s, B_s, C_local, k_pack=k_pack, transpose_B=True)
+
+    if has_bias:
+        @tl_lang.prim_func
+        def conv3d_general_bias(
+            X: tl_lang.Tensor((N, IC, D, H, W), dtype),
+            Weight: tl_lang.Tensor((OC, IC, KD, KH, KW), dtype),
+            Bias: tl_lang.Tensor((OC,), dtype),
+            Y: tl_lang.Tensor((N, OC, OD, OH, OW), dtype),
+        ):
+            with tl_lang.Kernel(tl_lang.ceildiv(OC, block_N), tl_lang.ceildiv(M, block_M), threads=threads) as (bx, by):
+                if swizzle_panel > 0:
+                    tl_lang.use_swizzle(panel_size=swizzle_panel)
+                C_local = tl_lang.alloc_fragment((block_M, block_N), accum_dtype)
+                W_flat = tl_lang.Tensor((OC, K), dtype, Weight.data)
+                tl_lang.clear(C_local)
+                if double_lds:
+                    run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+                else:
+                    run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+
+                for i, j in tl_lang.Parallel(block_M, block_N):
+                    m = by * block_M + i
+                    oc_idx = bx * block_N + j
+                    if m < M and oc_idx < OC:
+                        n_idx = m // OD_OH_OW
+                        m_rem = m % OD_OH_OW
+                        od_idx = m_rem // OH_OW
+                        m_rem2 = m_rem % OH_OW
+                        oh_idx = m_rem2 // OW
+                        ow_idx = m_rem2 % OW
+                        val = C_local[i, j] + tl_lang.cast(Bias[oc_idx], accum_dtype)
+                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = tl_lang.cast(val, dtype)
+
+        return conv3d_general_bias
+    else:
+        @tl_lang.prim_func
+        def conv3d_general_nobias(
+            X: tl_lang.Tensor((N, IC, D, H, W), dtype),
+            Weight: tl_lang.Tensor((OC, IC, KD, KH, KW), dtype),
+            Y: tl_lang.Tensor((N, OC, OD, OH, OW), dtype),
+        ):
+            with tl_lang.Kernel(tl_lang.ceildiv(OC, block_N), tl_lang.ceildiv(M, block_M), threads=threads) as (bx, by):
+                if swizzle_panel > 0:
+                    tl_lang.use_swizzle(panel_size=swizzle_panel)
+                C_local = tl_lang.alloc_fragment((block_M, block_N), accum_dtype)
+                W_flat = tl_lang.Tensor((OC, K), dtype, Weight.data)
+                tl_lang.clear(C_local)
+                if double_lds:
+                    run_k_loop_double_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+                else:
+                    run_k_loop_single_lds(X, W_flat, C_local, bx, by, 0, total_k_tiles)
+
+                for i, j in tl_lang.Parallel(block_M, block_N):
+                    m = by * block_M + i
+                    oc_idx = bx * block_N + j
+                    if m < M and oc_idx < OC:
+                        n_idx = m // OD_OH_OW
+                        m_rem = m % OD_OH_OW
+                        od_idx = m_rem // OH_OW
+                        m_rem2 = m_rem % OH_OW
+                        oh_idx = m_rem2 // OW
+                        ow_idx = m_rem2 % OW
+                        Y[n_idx, oc_idx, od_idx, oh_idx, ow_idx] = tl_lang.cast(C_local[i, j], dtype)
+
+        return conv3d_general_nobias
+
+
 def select_bf16_auto_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
     """Select the BF16 tile and tail-balance configuration."""
     block_N = 128
@@ -645,91 +962,3 @@ def select_bf16_auto_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
         group_oc_tiles_on_die=die_swizzle,
         use_s_barrier=True,
     )
-
-
-@lru_cache(maxsize=64)
-def _cached_wasp_kernel(M, N, K, **opts):
-    return gemm_bf16_wasp_bias(M, N, K, **opts)
-
-
-def conv3d_bf16(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-    stride: Union[int, Tuple[int, int, int]] = 1,
-    padding: Union[int, Tuple[int, int, int]] = 0,
-    dilation: Union[int, Tuple[int, int, int]] = 1,
-    num_persistent_blocks: Optional[int] = None,
-    auto_schedule: bool = True,
-    **kernel_opts,
-) -> torch.Tensor:
-    """Run BF16 Conv3d with a complete K reduction per output tile."""
-    if kernel_opts.pop("split_k", 1) != 1:
-        raise ValueError("BF16 Conv3d requires split_k=1")
-    if num_persistent_blocks is not None and (type(num_persistent_blocks) is not int or num_persistent_blocks <= 0):
-        raise ValueError("num_persistent_blocks must be a positive integer")
-    for name, tensor in (("x", x), ("weight", weight), ("bias", bias)):
-        if name == "bias" and tensor is None:
-            continue
-        if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.bfloat16:
-            raise TypeError(f"{name} must be a BF16 tensor")
-        if tensor.device != x.device or not tensor.is_contiguous():
-            raise ValueError(f"{name} must be contiguous and on the input device")
-    if x.ndim != 5 or weight.ndim != 5 or min(*x.shape, *weight.shape) <= 0:
-        raise ValueError("x and weight must have five positive dimensions")
-    N_b, IC, D, H, W = x.shape
-    OC, W_IC, KD, KH, KW = weight.shape
-    if IC != W_IC:
-        raise ValueError("input channels must match weight")
-    if bias is not None and bias.shape != (OC,):
-        raise ValueError(f"bias must have shape ({OC},)")
-    st = _triple(stride)
-    pad = _triple(padding)
-    dil = _triple(dilation)
-    if min(st) <= 0 or min(dil) <= 0 or min(pad) < 0:
-        raise ValueError("stride and dilation must be positive and padding nonnegative")
-    if any(size + 2 * padding_dim <= rate * (width - 1)
-           for size, padding_dim, rate, width in zip(x.shape[2:], pad, dil, weight.shape[2:])):
-        raise ValueError("effective kernel exceeds padded input")
-
-    if is_zerocopy_patchembed(D, H, W, (KD, KH, KW), st, pad, dil):
-        M = N_b
-        K = IC * KD * KH * KW
-        if num_persistent_blocks is None:
-            num_persistent_blocks = torch.cuda.get_device_properties(x.device).multi_processor_count
-        opts = select_bf16_auto_schedule(M, OC, K, num_persistent_blocks) if auto_schedule else {}
-        opts.update(kernel_opts)
-        opts["num_persistent_blocks"] = num_persistent_blocks
-        opts["has_bias"] = bias is not None
-        kernel = _cached_wasp_kernel(M, OC, K, **opts)
-        dummy_bias = bias if bias is not None else torch.empty(OC, device=x.device, dtype=torch.bfloat16)
-        out = kernel(x.view(M, K), weight.view(OC, K), dummy_bias)
-        return out.view(M, OC, 1, 1, 1)
-
-    from perf.convolution.conv3d_tl_v3 import get_conv3d_v3_runner
-
-    runner = get_conv3d_v3_runner(
-        N=N_b,
-        IC=IC,
-        D=D,
-        H=H,
-        W=W,
-        OC=OC,
-        kernel_size=(KD, KH, KW),
-        stride=st,
-        padding=pad,
-        dilation=dil,
-        has_bias=(bias is not None),
-        block_M=kernel_opts.get("block_M", 64),
-        block_N=kernel_opts.get("block_N", 64),
-        block_K=kernel_opts.get("block_K", 32),
-        threads=kernel_opts.get("threads", 256),
-        k_pack=kernel_opts.get("k_pack", 1),
-        swizzle_panel=kernel_opts.get("swizzle_panel", 0),
-        double_lds=kernel_opts.get("double_lds", False),
-    )
-    return runner(x, weight, bias)
-
-
-auto_select_gfx946_schedule = select_bf16_auto_schedule
-conv3d_bf16_gfx946 = conv3d_bf16

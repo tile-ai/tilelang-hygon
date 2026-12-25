@@ -2,12 +2,20 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from perf.convolution import conv3d_bf16_gfx946 as conv3d_impl
+from perf.convolution import conv3d_bf16_api
+from perf.convolution.conv3d_bf16 import _plan_tail_balance
 from perf.convolution.conv3d_bf16_api import conv3d_bf16, is_zerocopy_patchembed, select_bf16_auto_schedule
-from perf.convolution.conv3d_schedule import _plan_tail_balance
+from perf.convolution.conv_wasp_api import _resolve_hcu_device
 
 
 PATCH = (2, 16, 16)
+
+
+def _require_supported_hcu():
+    try:
+        _resolve_hcu_device(None)
+    except (RuntimeError, ValueError):
+        pytest.skip("requires supported HCU device")
 
 
 @pytest.mark.parametrize(
@@ -56,8 +64,11 @@ def test_patch_embed_schedule(rows, cus):
 ])
 def test_invalid_conv3d_inputs(options):
     with pytest.raises(ValueError):
-        conv3d_bf16(torch.empty(1, 3, *PATCH, dtype=torch.bfloat16),
-                                  torch.empty(8, 3, *PATCH, dtype=torch.bfloat16), **options)
+        conv3d_bf16(
+            torch.empty(1, 3, *PATCH, dtype=torch.bfloat16),
+            torch.empty(8, 3, *PATCH, dtype=torch.bfloat16),
+            **options,
+        )
 
 
 @pytest.mark.parametrize("has_bias", [False, True])
@@ -67,7 +78,8 @@ def test_patch_embed_uses_input_views(monkeypatch, has_bias):
     weight = torch.randn(8, 3, *PATCH, generator=generator).bfloat16()
     bias = torch.randn(8, generator=generator).bfloat16() if has_bias else None
 
-    def fake_compile(rows, channels, reduction, **options):
+    def fake_compile(device_index, rows, channels, reduction, **options):
+        assert device_index is None
         assert (rows, channels, reduction) == (4, 8, 1536)
         assert options["has_bias"] == has_bias
 
@@ -79,7 +91,7 @@ def test_patch_embed_uses_input_views(monkeypatch, has_bias):
 
         return run
 
-    monkeypatch.setattr(conv3d_impl, "_cached_wasp_kernel", fake_compile)
+    monkeypatch.setattr(conv3d_bf16_api, "_cached_wasp_kernel", fake_compile)
     actual = conv3d_bf16(data, weight, bias, stride=PATCH, num_persistent_blocks=96)
     expected = F.conv3d(data.float(), weight.float(), bias.float() if has_bias else None, stride=PATCH)
     torch.testing.assert_close(actual, expected)
@@ -96,15 +108,11 @@ def test_patch_embed_uses_input_views(monkeypatch, has_bias):
     ids=["patch-embed", "padding", "stride-dilation"],
 )
 def test_conv3d_bf16(rows, shape, filters, stride, padding, dilation, has_bias, options):
-    _assert_conv3d_gfx946(rows, shape, filters, stride, padding, dilation, has_bias, options)
+    _assert_conv3d_bf16(rows, shape, filters, stride, padding, dilation, has_bias, options)
 
 
-def _assert_conv3d_gfx946(rows, shape, filters, stride, padding, dilation, has_bias, options):
-    if not torch.cuda.is_available():
-        pytest.skip("requires gfx946 hardware or PMD")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if getattr(props, "gcnArchName", "").split(":", 1)[0] != "gfx946":
-        pytest.skip("requires gfx946 hardware or PMD")
+def _assert_conv3d_bf16(rows, shape, filters, stride, padding, dilation, has_bias, options):
+    _require_supported_hcu()
 
     generator = torch.Generator().manual_seed(42)
     data = (torch.randn(rows, 3, *shape, generator=generator) * 0.25).bfloat16()
@@ -135,7 +143,7 @@ def _assert_conv3d_gfx946(rows, shape, filters, stride, padding, dilation, has_b
     ],
 )
 def test_patch_embed_cta_barrier(rows, patch, options):
-    _assert_conv3d_gfx946(
+    _assert_conv3d_bf16(
         rows, patch, (128, 3, *patch), patch, 0, 1, True,
         dict(auto_schedule=False, use_s_barrier=True, **options),
     )

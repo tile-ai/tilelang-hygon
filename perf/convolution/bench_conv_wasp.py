@@ -388,7 +388,7 @@ def main():
     parser.add_argument(
         "--auto-schedule",
         action="store_true",
-        help="enable HyTiS-style automatic dual-die layout and tail tier selection (INT8 only)",
+        help="enable automatic dual-die layout and tail tier selection (INT8 only)",
     )
     parser.add_argument(
         "--tail-balance-m", type=int, choices=(64, 128), default=128,
