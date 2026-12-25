@@ -1468,7 +1468,7 @@ def _fp4_e2m1fn_decode(logical: torch.Tensor) -> torch.Tensor:
 
 def _pack_fp4_last_dim(logical: torch.Tensor) -> torch.Tensor:
     logical = logical.to(torch.uint8)
-    return (logical[..., 0::2] | (logical[..., 1::2] << 4)).contiguous().view(torch.int8)
+    return (logical[..., 0::2] | (logical[..., 1::2] << 4)).contiguous().view(T.float4_e2m1fn.as_torch())
 
 
 def _torch_dtype(dtype: str):
