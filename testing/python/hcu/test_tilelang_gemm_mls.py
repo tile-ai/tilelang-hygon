@@ -887,6 +887,8 @@ def test_gemm_mls_b16(M, N, K, trans_A, trans_B, block_M, block_N, block_K, num_
     [
         pytest.param(64, 64, 64, False, True, 32, 32, 64, 128, id="at_bn_multi_block"),
         pytest.param(96, 96, 198, False, True, 64, 64, 128, 128, id="at_bn_non_power_of_two"),
+        # The second warp starts at row 48 and crosses the slot group at row 64.
+        pytest.param(96, 32, 192, False, True, 96, 32, 192, 128, id="at_bn_96x32x192_cross_group"),
         pytest.param(64, 64, 32, True, False, 64, 64, 32, 128, id="an_bt_single_block"),
         pytest.param(64, 64, 64, True, False, 32, 32, 64, 128, id="an_bt_multi_block"),
         pytest.param(96, 96, 241, True, False, 64, 64, 128, 128, id="an_bt_non_power_of_two"),
@@ -975,7 +977,7 @@ def test_gemm_mls_f16_explicit_stage0(grouped):
         pytest.param(128, 128, 32, True, False, 64, 64, 32, 64, id="an_bt_64x32_multi_block"),
         pytest.param(128, 128, 32, True, False, 128, 128, 32, 64, id="an_bt_128x16_single"),
         pytest.param(256, 256, 32, True, False, 128, 128, 32, 64, id="an_bt_128x16_multi_block"),
-        pytest.param(256, 256, 32, True, False, 256, 256, 32, 128, id="an_bt_128x16_multi_tile"),
+        pytest.param(128, 128, 64, True, False, 128, 128, 64, 128, id="an_bt_128x16_multi_tile"),
         pytest.param(16, 16, 64, False, True, 16, 16, 64, 64, id="at_bn_16x64_single"),
         pytest.param(32, 32, 64, False, True, 16, 16, 64, 64, id="at_bn_16x64_multi_block"),
         pytest.param(32, 32, 64, False, True, 32, 32, 64, 64, id="at_bn_32x64_single"),
@@ -985,6 +987,10 @@ def test_gemm_mls_f16_explicit_stage0(grouped):
         pytest.param(32, 32, 256, False, True, 32, 32, 128, 64, id="at_bn_16x128_multi_tile"),
         pytest.param(64, 64, 128, False, True, 64, 64, 128, 64, id="at_bn_64x128_multi_block"),
         pytest.param(64, 64, 256, False, True, 64, 64, 256, 64, id="at_bn_64x128_multi_k"),
+        pytest.param(48, 48, 256, False, True, 48, 48, 256, 64, id="at_bn_48x256_mn3_k2"),
+        pytest.param(16, 16, 384, False, True, 16, 16, 384, 64, id="at_bn_16x384_k3"),
+        pytest.param(32, 32, 512, False, True, 32, 32, 512, 256, id="at_bn_32x512_k4"),
+        pytest.param(64, 32, 512, False, True, 64, 32, 512, 256, id="at_bn_64x32x512_k4"),
     ],
 )
 def test_gemm_mls_fp8(M, N, K, trans_A, trans_B, block_M, block_N, block_K, num_threads):
@@ -1250,12 +1256,13 @@ def test_gemm_mls_ds_read_format_fp8(M, N, K, trans_A, trans_B, block_M, block_N
 
 
 @pytest.mark.skipif(
-    current_hcu_arch_string() not in {"gfx946", "gfx948"},
-    reason="partial 4K-slot K groups are specific to gfx946 matrix_load",
+    current_hcu_arch_string() not in {"gfx92a", "gfx946", "gfx948"},
+    reason="requires matrix_load with 4 KiB slot groups",
 )
 @pytest.mark.parametrize(
     "in_dtype, N, K",
     [
+        pytest.param("float16", 128, 48, id="b16_k3"),
         pytest.param("float16", 128, 80, id="b16_k5"),
         pytest.param("float8_e4m3fn", 256, 96, id="b8_k6"),
     ],
@@ -1276,6 +1283,15 @@ def test_gemm_mls_nontrans_partial_k_slot_group(in_dtype, N, K):
         block_K=K,
         num_threads=64,
     )
+
+
+def test_mls_nontrans_partial_k_plane_size():
+    """Two MN issues with three K slots each leave one trailing KiB unused."""
+    buf = tvm.tirx.decl_buffer((2, 48, 256), "float8_e4m3fn", scope="shared")
+    region = [tvm.ir.Range(1, 2), tvm.ir.Range(0, 48), tvm.ir.Range(0, 256)]
+    target = tvm.target.Target({"kind": "hcu", "mcpu": current_hcu_arch_string()})
+    packed = tvm.get_global_func("tl.GetMlsPackedLeadingAccess")(buf, region, 128, 16, False, target, 8)
+    assert tuple(map(int, packed)) == (15 * 1024, 15 * 1024)
 
 
 @pytest.mark.parametrize(
@@ -1452,7 +1468,7 @@ def _fp4_e2m1fn_decode(logical: torch.Tensor) -> torch.Tensor:
 
 def _pack_fp4_last_dim(logical: torch.Tensor) -> torch.Tensor:
     logical = logical.to(torch.uint8)
-    return (logical[..., 0::2] | (logical[..., 1::2] << 4)).contiguous().view(torch.int8)
+    return (logical[..., 0::2] | (logical[..., 1::2] << 4)).contiguous().view(T.float4_e2m1fn.as_torch())
 
 
 def _torch_dtype(dtype: str):
@@ -1464,14 +1480,14 @@ def _torch_dtype(dtype: str):
 
 
 def _make_mixed_mls_input(shape, dtype: str, row_mul: int, col_mul: int):
-    rows = torch.arange(shape[0], device="cuda", dtype=torch.float32)[:, None]
-    cols = torch.arange(shape[1], device="cuda", dtype=torch.float32)[None, :]
+    rows = torch.arange(shape[0], device="cpu", dtype=torch.float32)[:, None]
+    cols = torch.arange(shape[1], device="cpu", dtype=torch.float32)[None, :]
     value = ((rows * row_mul + cols * col_mul) % 13 - 6) / 8.0
     if dtype == "float4_e2m1fn":
         logical = ((rows.to(torch.uint8) * row_mul + cols.to(torch.uint8) * col_mul) & 0x0F).to(torch.uint8)
-        return _pack_fp4_last_dim(logical), _fp4_e2m1fn_decode(logical.cpu())
+        return _pack_fp4_last_dim(logical).cuda(), _fp4_e2m1fn_decode(logical)
     tensor = value.to(_torch_dtype(dtype))
-    return tensor, tensor.cpu().to(torch.float32)
+    return tensor.cuda(), tensor.to(torch.float32)
 
 
 def run_gemm_mls_ds_read_format_b4(
@@ -1506,21 +1522,22 @@ def run_gemm_mls_ds_read_format_b4(
 
     A_shape = (K, M) if trans_A else (M, K)
     B_shape = (N, K) if trans_B else (K, N)
-    a_rows = torch.arange(A_shape[0], device="cuda", dtype=torch.uint8)[:, None]
-    a_cols = torch.arange(A_shape[1], device="cuda", dtype=torch.uint8)[None, :]
-    b_rows = torch.arange(B_shape[0], device="cuda", dtype=torch.uint8)[:, None]
-    b_cols = torch.arange(B_shape[1], device="cuda", dtype=torch.uint8)[None, :]
+    # Keep indices wide so successive 256-element FP4 tiles have distinct inputs.
+    a_rows = torch.arange(A_shape[0], device="cpu")[:, None]
+    a_cols = torch.arange(A_shape[1], device="cpu")[None, :]
+    b_rows = torch.arange(B_shape[0], device="cpu")[:, None]
+    b_cols = torch.arange(B_shape[1], device="cpu")[None, :]
     A_logical = (a_rows * 3 + a_cols * 5 + a_rows // 7 + a_cols // 11) & 0x0F
     B_logical = (b_rows * 7 + b_cols * 2 + b_rows // 5 + b_cols // 13) & 0x0F
-    A = _pack_fp4_last_dim(A_logical)
-    B = _pack_fp4_last_dim(B_logical)
+    A = _pack_fp4_last_dim(A_logical).cuda()
+    B = _pack_fp4_last_dim(B_logical).cuda()
 
     torch.cuda.synchronize()
     lib_out = profiler.func(A, B)
     torch.cuda.synchronize()
 
-    A_ref = _fp4_e2m1fn_decode(A_logical.cpu())
-    B_ref = _fp4_e2m1fn_decode(B_logical.cpu())
+    A_ref = _fp4_e2m1fn_decode(A_logical)
+    B_ref = _fp4_e2m1fn_decode(B_logical)
     if trans_A:
         A_ref = A_ref.T
     if trans_B:
@@ -1861,6 +1878,7 @@ def test_mls_ds_read_format_b4_copy_to_global(M, K, block_M, block_K, num_thread
         pytest.param(16, 32, 256, False, True, 16, 32, 256, 64, id="at_bn_a_16x256_single"),
         pytest.param(32, 64, 256, False, True, 32, 64, 256, 128, id="at_bn_16x256_slot_fallback"),
         pytest.param(32, 64, 512, False, True, 32, 64, 512, 128, id="at_bn_16x256_multi_k"),
+        pytest.param(16, 32, 768, False, True, 16, 32, 768, 64, id="at_bn_16x256_k3"),
     ],
 )
 def test_gemm_mls_b4_nopad(M, N, K, trans_A, trans_B, block_M, block_N, block_K, num_threads):
@@ -2279,6 +2297,61 @@ def test_gemm_mls_ds_read_matrix_store_b32(m, n, k, block_m, block_n, block_k, t
     actual = output.cpu()
     expected = a.float() @ b.float().T
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "dtype, k, load_n, start_n",
+    [
+        pytest.param("float16", 192, 32, 0, id="b16_k3"),
+        pytest.param("float8_e4m3fn", 128, 80, 48, id="b8_cross_group"),
+    ],
+)
+def test_gemm_mls_ds_read_alt2_b_subview(dtype, k, load_n, start_n):
+    """Select an MLS writer compatible with the entire Alt2 read window."""
+
+    @T.prim_func
+    def main(A: T.Tensor((32, k), dtype), B: T.Tensor((load_n, k), dtype), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, threads=64):
+            a_shared = T.alloc_shared((32, k), dtype)
+            b_shared = T.alloc_shared((load_n, k), dtype)
+            a = T.alloc_fragment((32, k), dtype)
+            b = T.alloc_fragment((32, k), dtype)
+            c = T.alloc_fragment((32, 32), "float32")
+            T.clear(c)
+            T.matrix_load(A, a_shared)
+            T.matrix_load(B, b_shared)
+            T.ptx_wait_group(0)
+            T.ds_read_format(a_shared, a)
+            T.ds_read_format(b_shared[start_n : start_n + 32, :], b, alt=2)
+            T.gemm(a, b, c, False, True, annotations={"tl.hcu_mmac_lit": 0})
+            T.copy(c, C)
+
+    kernel = _compile_with_fp8_launch(main, [2], dtype)
+
+    def ref_program(a, b):
+        return a.cpu().float() @ b.cpu()[start_n : start_n + 32].float().T
+
+    _assert_allclose_on_cpu(kernel.get_profiler(), ref_program)
+
+
+def test_mls_reject_mixed_alt_readers():
+    @T.prim_func
+    def main(A: T.Tensor((32, 64), "float16"), C: T.Tensor((32, 32), "float32")):
+        with T.Kernel(1, threads=64):
+            shared = T.alloc_shared((32, 64), "float16")
+            a = T.alloc_fragment((32, 64), "float16")
+            b = T.alloc_fragment((32, 64), "float16")
+            c = T.alloc_fragment((32, 32), "float32")
+            T.clear(c)
+            T.matrix_load(A, shared)
+            T.ptx_wait_group(0)
+            T.ds_read_format(shared, a)
+            T.ds_read_format(shared, b, alt=2)
+            T.gemm(a, b, c, False, True, annotations={"tl.hcu_mmac_lit": 0})
+            T.copy(c, C)
+
+    with pytest.raises(tvm.error.InternalError, match="cannot mix Alt1 and Alt2 readers"):
+        tl.lower(main, target="auto", enable_device_compile=False)
 
 
 def test_gemm_an_bt_linear_ds_read_b_subview():
