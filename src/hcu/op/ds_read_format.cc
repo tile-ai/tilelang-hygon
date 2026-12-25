@@ -16,7 +16,6 @@
 #include <tvm/tirx/op.h>
 
 #include <algorithm>
-#include <map>
 #include <sstream>
 
 namespace tvm {
@@ -26,71 +25,6 @@ using namespace tirx;
 using namespace ffi;
 
 namespace {
-
-// mls_ds_traits: (mls_tile_mn, mls_tile_k, trans, alt) -> (read_tile_mn,
-// read_tile_k).
-using MlsReadKey = std::tuple<int, int, bool, int>;
-using MlsReadMap = std::map<MlsReadKey, std::pair<int, int>>;
-
-// b16: from mls_ds_traits.hpp (gfx938/gfx946).
-static const MlsReadMap kMlsToReadTileB16 = {
-    {{32, 16, false, 1}, {32, 16}}, {{32, 16, false, 2}, {32, 16}},
-    {{64, 16, false, 1}, {32, 16}}, {{64, 16, false, 2}, {32, 16}},
-    {{32, 32, false, 1}, {32, 16}}, {{32, 32, false, 2}, {32, 16}},
-    {{16, 32, true, 1}, {16, 32}},  {{16, 32, true, 2}, {16, 32}},
-    {{32, 32, true, 1}, {16, 32}},  {{32, 32, true, 2}, {16, 32}},
-    {{16, 64, true, 1}, {16, 32}},  {{16, 64, true, 2}, {16, 32}},
-};
-
-// B8 logical read tiles. Alt4 combines two native reads into a single
-// 64x32 MMAC fragment.
-static const MlsReadMap kMlsToReadTileB8 = {
-    {{64, 16, false, 1}, {32, 32}},  {{64, 16, false, 2}, {32, 32}},
-    {{64, 16, false, 4}, {64, 32}},  {{128, 16, false, 1}, {32, 32}},
-    {{128, 16, false, 2}, {32, 32}}, {{128, 16, false, 4}, {64, 32}},
-    {{64, 32, false, 1}, {32, 32}},  {{64, 32, false, 2}, {32, 32}},
-    {{64, 32, false, 4}, {64, 32}},  {{16, 64, true, 1}, {16, 64}},
-    {{16, 128, true, 1}, {16, 64}},  {{16, 128, true, 2}, {32, 32}},
-    {{32, 64, true, 1}, {16, 64}},   {{32, 64, true, 2}, {32, 32}},
-    {{32, 64, true, 4}, {64, 32}},
-};
-
-// b4 format path: source and destination are both packed b4.
-static const MlsReadMap kMlsToReadTileB4 = {
-    {{128, 16, false, 1}, {32, 64}},
-    {{256, 16, false, 1}, {32, 64}},
-    {{16, 128, true, 1}, {32, 64}},
-    {{16, 256, true, 1}, {16, 128}},
-};
-
-static const MlsReadMap kMlsToReadTileB32 = {
-    {{16, 16, false, 1}, {16, 16}},
-    {{16, 16, true, 1}, {16, 16}},
-};
-
-void GetReadTileFromMlsTile(bool trans, int mls_tile_mn, int mls_tile_k,
-                            int alt, int element_bits, int &read_tile_mn,
-                            int &read_tile_k) {
-  MlsReadKey key(mls_tile_mn, mls_tile_k, trans, alt);
-  const MlsReadMap *m = element_bits == 16   ? &kMlsToReadTileB16
-                        : element_bits == 8  ? &kMlsToReadTileB8
-                        : element_bits == 4  ? &kMlsToReadTileB4
-                        : element_bits == 32 ? &kMlsToReadTileB32
-                                             : nullptr;
-  ICHECK(m != nullptr) << "GetReadTileFromMlsTile: unsupported element "
-                          "bitwidth="
-                       << element_bits;
-  auto it = m->find(key);
-  if (it != m->end()) {
-    read_tile_mn = it->second.first;
-    read_tile_k = it->second.second;
-  } else {
-    LOG(FATAL) << "GetReadTileFromMlsTile: no entry for (mls_mn=" << mls_tile_mn
-               << ", mls_k=" << mls_tile_k << ", trans=" << trans
-               << ", alt=" << alt << ", element_bits=" << element_bits
-               << "). Add to kMlsToReadTileB16/B8/B4/B32.";
-  }
-}
 
 std::string DsReadFormatDTypeString(DataType dtype) {
   if (dtype.is_bfloat16()) {
@@ -139,18 +73,17 @@ void ComputeDsReadFormatWarpPartition(bool trans, int block_mn, int block_k,
 }
 
 struct DsReadMlsPhysicalInfo {
-  int warp_mn;
-  int warp_k;
-  int tile_mn;
-  int tile_k;
-  int element_bits;
+  const MlsTileConfig &tile;
+  const MlsFormat &format;
 };
 
 DsReadMlsPhysicalInfo InferDsReadMlsPhysicalInfo(
     const Buffer &src, bool trans, int block_size, Target target,
     const Optional<MlsLdsDescriptor> &descriptor, int alt) {
   auto [lds_mn, lds_k] = MlsBlockDims(src, trans);
-  DsReadMlsPhysicalInfo info{0, 0, 0, 0, src->dtype.bits()};
+  const int lds_bits = src->dtype.bits();
+  const int src_bits = src->dtype.is_float4() ? 4 : lds_bits;
+  int tile_mn, tile_k;
   if (descriptor.defined()) {
     const auto &desc = descriptor.value();
     ICHECK_EQ(desc->trans, trans)
@@ -163,19 +96,21 @@ DsReadMlsPhysicalInfo InferDsReadMlsPhysicalInfo(
     ICHECK_GT(desc->tile_k, 0);
     ICHECK_EQ(lds_mn % desc->tile_mn, 0);
     ICHECK_EQ(lds_k % desc->tile_k, 0);
-    info.tile_mn = desc->tile_mn;
-    info.tile_k = desc->tile_k;
-    info.element_bits = desc->physical_bits;
-    return info;
+    tile_mn = desc->tile_mn;
+    tile_k = desc->tile_k;
+  } else {
+    int warp_mn, warp_k;
+    ComputeMlsWarpPartition(
+        trans, static_cast<int>(lds_mn), static_cast<int>(lds_k), block_size,
+        target, src_bits, warp_mn, warp_k, tile_mn, tile_k, lds_bits);
   }
-  const bool fp4 = src->dtype.is_float4();
-  const int requested_lds_bits = src->dtype.bits();
-  ComputeMlsWarpPartition(
-      trans, static_cast<int>(lds_mn), static_cast<int>(lds_k), block_size,
-      target, fp4 ? 4 : src->dtype.bits(), info.warp_mn, info.warp_k,
-      info.tile_mn, info.tile_k, requested_lds_bits);
-  info.element_bits = src->dtype.bits();
-  return info;
+  const auto &tile =
+      GetMlsTileConfig(target, tile_mn, tile_k, trans, src_bits, lds_bits);
+  const auto &format = tile.GetReadFormat(target, alt);
+  // Without a producer descriptor only the default packing can be assumed.
+  ICHECK(descriptor.defined() || format.writer_alt == 1)
+      << "Alt" << alt << " requires a matching MLS producer descriptor";
+  return {tile, format};
 }
 
 LayoutMap InferLayoutWithGemmDep(const DsReadFormatNode *self,
@@ -288,6 +223,8 @@ DsReadFormat::DsReadFormat(Array<PrimExpr> args,
   }
   ICHECK(node->alt_ == 1 || node->alt_ == 2 || node->alt_ == 4)
       << "ds_read_format alt must be 1, 2, or 4, got " << node->alt_;
+  ICHECK(node->alt_ != 4 || node->src->dtype.bits() == 8)
+      << "Alt4 ds_read_format requires an 8-bit LDS format";
   node->gemm_dep_ = GetMlsGemmDepFromAnnotations(annotations);
   node->lds_descriptor_ = GetMlsLdsDescriptorFromAnnotations(annotations);
   if (auto trans = GetMlsTransFromAnnotations(annotations)) {
@@ -311,6 +248,39 @@ DsReadFormat::DsReadFormat(Array<PrimExpr> args,
   data_ = std::move(node);
 }
 
+bool DsReadFormatNode::IsMlsSliceCompatible(const MlsTileConfig &tile,
+                                            const MlsFormat &format) const {
+  // The inner issue axis is MN for transposed loads and K otherwise.
+  const auto rank = src_ranges.size();
+  ICHECK_GE(rank, 2U);
+  const auto &inner = src_ranges[rank - 2];
+  const auto &outer = src_ranges[rank - 1];
+  const auto *start = as_const_int(inner->min);
+  const auto *extent = as_const_int(inner->extent);
+  const auto *outer_start = as_const_int(outer->min);
+  const auto *outer_extent = as_const_int(outer->extent);
+  const int inner_tile = tile.trans ? tile.tile_mn : tile.tile_k;
+  const int outer_tile = tile.trans ? tile.tile_k : tile.tile_mn;
+  if (!start || !extent || !outer_start || !outer_extent ||
+      *start % inner_tile || *extent % inner_tile ||
+      *outer_start % outer_tile || *outer_extent % outer_tile)
+    return false;
+
+  const auto &layout = tile.GetWriterLayout(format.writer_alt);
+  if (layout.slots_per_part) {
+    // Group boundaries must fall between complete logical reads.
+    const int group = inner_tile * layout.slots_per_part;
+    // An interleaved transposed read spans 16 MN rows per way.
+    const int span =
+        tile.trans ? 16 * format.read_alt : format.read_tile.second;
+    for (int64_t offset = group - *start % group; offset < *extent;
+         offset += group)
+      if (offset % span)
+        return false;
+  }
+  return true;
+}
+
 TileOperator DsReadFormatNode::Clone() const {
   auto op = tvm::ffi::make_object<DsReadFormatNode>(*this);
   return DsReadFormat(op);
@@ -321,10 +291,9 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
   if (completed_)
     return {};
 
-  if (!hcu_linear_ds_read_ && alt_ != 1) {
+  // Without an MLS producer the requested format must be native.
+  if (!hcu_linear_ds_read_ && !lds_descriptor_.defined() && alt_ != 1) {
     const int bits = src->dtype.bits();
-    ICHECK(alt_ != 4 || bits == 8)
-        << "Alt4 ds_read_format requires an 8-bit LDS format";
     const bool trans = gemm_dep_.defined()
                            ? gemm_dep_.value()->trans
                            : (has_mls_trans_ ? mls_trans_ : true);
@@ -332,9 +301,6 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
         << "Target does not support the requested "
         << (trans ? "transposed" : "non-transposed") << " B" << bits << " Alt"
         << alt_ << " DS read";
-    ICHECK(alt_ != 4 || trans ||
-           TargetSupportsHcuNonTransposedMlsB8Alt4(T.target))
-        << "Non-transposed B8 Alt4 cannot read the default MLS LDS packing";
   }
 
   LayoutMap result;
@@ -348,10 +314,10 @@ LayoutMap DsReadFormatNode::InferLayout(const LayoutInferArgs &T,
     int block_size = static_cast<int>(*as_const_int(T.thread_bounds->extent));
     DsReadMlsPhysicalInfo info = InferDsReadMlsPhysicalInfo(
         src, trans, block_size, T.target, lds_descriptor_, alt_);
-    const int alt = alt_;
-    int read_tile_mn, read_tile_k;
-    GetReadTileFromMlsTile(trans, info.tile_mn, info.tile_k, alt,
-                           info.element_bits, read_tile_mn, read_tile_k);
+    ICHECK(IsMlsSliceCompatible(info.tile, info.format))
+        << "Incompatible DS read slice for MLS tile " << info.tile.tile_mn
+        << "x" << info.tile.tile_k << " Alt" << alt_;
+    const auto [read_tile_mn, read_tile_k] = info.format.read_tile;
     int warp_mn, warp_k;
     ComputeDsReadFormatWarpPartition(
         trans, static_cast<int>(block_mn), static_cast<int>(block_k),
@@ -649,23 +615,27 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
                           IntImm(DataType::Int(32), warp_id_offset)}));
   }
 
-  int tile_mn = 0;
-  int tile_k = 0;
   int w_mn = 0;
   int w_k = 0;
   int min_n_per_warp = 0;
   // Mls tile / LdsDesc must follow the *full* LDS write shape.
   DsReadMlsPhysicalInfo info = InferDsReadMlsPhysicalInfo(
       src, ds_trans, block_size, T.target, lds_descriptor_, alt_);
-  tile_mn = info.tile_mn;
-  tile_k = info.tile_k;
-  const int lds_physical_bits = info.element_bits;
+  const int tile_mn = info.tile.tile_mn;
+  const int tile_k = info.tile.tile_k;
+  const int lds_physical_bits = info.tile.lds_bits;
   const int reg_bits = dst->dtype.bits();
   if (src->dtype.is_float4()) {
     ICHECK(dst->dtype.is_float4())
         << "ds_read_format FP4 source requires packed/unpacked FP4 fragment, "
            "got dst dtype="
         << dst->dtype;
+    if (lds_physical_bits == 4 && reg_bits == 8) {
+      // mls_ds_traits selects a 32x32 PADBYTE read for an unpacked fragment.
+      ICHECK(TargetSupportsHcuDsReadAlt(T.target, lds_physical_bits, 32, 32,
+                                        ds_trans, info.format.ds.alt))
+          << "Unsupported B4 PADBYTE read on " << GetHcuArchString(T.target);
+    }
     ICHECK(!(src->dtype.is_float4_e2m1_unpacked() &&
              dst->dtype.is_float4_e2m1fn()))
         << "ds_read_format does not support unpacked-b8 LDS to packed-b4 "
@@ -677,29 +647,14 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
   ICHECK(origin_mn_c && origin_k_c)
       << "ds_read_format requires static last-2 logical origins, got "
       << origin_mn << ", " << origin_k;
-  ICHECK_EQ(*origin_mn_c % tile_mn, 0)
-      << "ds_read_format slice origin_mn=" << *origin_mn_c
-      << " must be divisible by mls_tile_mn=" << tile_mn;
-  ICHECK_EQ(*origin_k_c % tile_k, 0)
-      << "ds_read_format slice origin_k=" << *origin_k_c
-      << " must be divisible by mls_tile_k=" << tile_k;
-  ICHECK_EQ(read_mn % tile_mn, 0)
-      << "ds_read_format slice extent_mn=" << read_mn
-      << " must be divisible by mls_tile_mn=" << tile_mn;
-  ICHECK_EQ(read_k % tile_k, 0)
-      << "ds_read_format slice extent_k=" << read_k
-      << " must be divisible by mls_tile_k=" << tile_k;
+  ICHECK(IsMlsSliceCompatible(info.tile, info.format))
+      << "Incompatible ds_read_format slice for MLS tile " << tile_mn << "x"
+      << tile_k << " Alt" << alt_ << " at (" << origin_mn << ", " << origin_k
+      << ") with extent (" << read_mn << ", " << read_k << ")";
   ICHECK_LE(*origin_mn_c + read_mn, lds_mn);
   ICHECK_LE(*origin_k_c + read_k, lds_k);
 
   if (gemm_dep_.defined()) {
-    if (alt_ == 4) {
-      ICHECK(lds_physical_bits == 8 &&
-             kMlsToReadTileB8.count({tile_mn, tile_k, ds_trans, alt_}))
-          << "Unsupported Alt4 DS read for LDS atom " << tile_mn << "x"
-          << tile_k << ", trans=" << ds_trans
-          << ", LDS bits=" << lds_physical_bits;
-    }
     const auto *meta = gemm_dep_.get();
     GemmWarpPolicy policy(meta->gemm_policy);
     const bool a_mls_trans = !meta->gemm_trans_a;
@@ -717,11 +672,7 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
     w_mn = meta->feeds_slot == 0 ? warp_m : warp_n;
     w_k = warp_k_part;
   } else {
-    const int alt = alt_;
-    const int element_bits = lds_physical_bits;
-    int read_tile_mn, read_tile_k;
-    GetReadTileFromMlsTile(ds_trans, tile_mn, tile_k, alt, element_bits,
-                           read_tile_mn, read_tile_k);
+    const auto [read_tile_mn, read_tile_k] = info.format.read_tile;
     ComputeDsReadFormatWarpPartition(
         ds_trans, static_cast<int>(read_mn), static_cast<int>(read_k),
         block_size, T.target, read_tile_mn, read_tile_k, w_mn, w_k);
@@ -752,11 +703,8 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
          << total_warp << ", " << w_mn << ", " << w_k << ", " << dtype_str
          << ", " << alt_ << ", " << (ds_trans ? "true" : "false")
          << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
-         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits;
-      if (alt_ != 1) {
-        ss << ", " << min_n_per_warp;
-      }
-      ss << ">";
+         << target_dtype_str << ", " << lds_physical_bits << ", " << reg_bits
+         << ", " << min_n_per_warp << ">";
     }
   } else {
     ss << "tl::mls::ds_read_format_tensor_common<tl::sequence<" << lds_mn
@@ -781,7 +729,7 @@ Stmt DsReadFormatNode::Lower(const LowerArgs &T,
         << src_buf->shape.size() << " vs region rank=" << sr;
     if (auto packed_offset = TryGetMlsPackedLeadingElemOffset(
             src_buf, this->src_ranges, tile_mn, tile_k, ds_trans, T.target,
-            lds_physical_bits)) {
+            lds_physical_bits, info.format.writer_alt)) {
       src_leading_elem_offset = packed_offset.value();
     } else {
       Array<PrimExpr> src_idx_leading;

@@ -92,7 +92,7 @@ template <> struct DsreadmFormatDispatcher<1, 32, 32, 2, false> {
 // Two DS_S_READ_M64X16_B8_ALT4 per logical tile.
 template <> struct DsreadmFormatDispatcher<1, 64, 32, 4, false> {
   using Type =
-      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4>;
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4<4>>;
 };
 
 // --------------------------------

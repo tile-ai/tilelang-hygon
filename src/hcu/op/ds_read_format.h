@@ -15,6 +15,9 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+struct MlsTileConfig;
+struct MlsFormat;
+
 class DsReadFormatNode : public TileOperatorNode {
 public:
   Buffer src, dst;
@@ -48,6 +51,9 @@ public:
         .def_ro("gemm_dep_", &DsReadFormatNode::gemm_dep_);
   }
 
+  /// Check that an entire source slice fits the selected MLS/DS format.
+  bool IsMlsSliceCompatible(const MlsTileConfig &tile,
+                            const MlsFormat &format) const;
   Stmt Lower(const LowerArgs &T, arith::Analyzer *analyzer) const override;
   LayoutMap InferLayout(const LayoutInferArgs &T,
                         InferLevel level) const override;

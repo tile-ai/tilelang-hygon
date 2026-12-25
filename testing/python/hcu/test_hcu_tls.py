@@ -1465,7 +1465,7 @@ def test_tls_b8_inline_store_bounds():
         pytest.param(False, "int8", "int32", "gfx92a", 0, None, id="gfx92a-int8-lts0"),
         pytest.param(False, "float8_e4m3fn", "float32", "gfx92a", 0, None, id="gfx92a-fp8-lts0"),
         pytest.param(False, "float16", "float32", "gfx946", 1, "requires an 8-bit LDS format", id="reject-b16"),
-        pytest.param(False, "int8", "int32", "gfx938", 1, "requested transposed B8 Alt4 DS read", id="reject-gfx938-transposed"),
+        pytest.param(False, "int8", "int32", "gfx938", 1, None, id="gfx938-int8-transposed"),
         pytest.param(False, "int8", "int32", "gfx92a", 1, "target with MMAC LTS", id="reject-gfx92a-mmac"),
     ],
 )
@@ -1473,7 +1473,8 @@ def test_b8_alt4_gemm_warp_recompute(relay, dtype, accum_dtype, arch, lts, error
     if error is None and arch == "gfx946":
         _require_gfx946()
     element_bits = 16 if dtype == "float16" else 8
-    descriptor = tvm.get_global_func("tl.MakeMlsLdsDescriptor")(32, 512 // element_bits, True, 1, element_bits)
+    writer_alt = 4 if arch == "gfx938" else 1
+    descriptor = tvm.get_global_func("tl.MakeMlsLdsDescriptor")(32, 512 // element_bits, True, writer_alt, element_bits)
     mls_annotations = {"tl.mls_lds_descriptor": descriptor, "no_implicit_async_commit_wait": 1}
     mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": lts}
 
@@ -1537,7 +1538,8 @@ def test_b8_alt4_gemm_warp_recompute(relay, dtype, accum_dtype, arch, lts, error
 )
 def test_b8_alt4_gemm_non_transposed(arch, tile_n, tile_k, lts):
     n = max(64, tile_n)
-    descriptor = tvm.get_global_func("tl.MakeMlsLdsDescriptor")(tile_n, tile_k, False, 1, 8)
+    writer_alt = 4 if arch == "gfx938" else 1
+    descriptor = tvm.get_global_func("tl.MakeMlsLdsDescriptor")(tile_n, tile_k, False, writer_alt, 8)
     mls_annotations = {"tl.mls_lds_descriptor": descriptor, "no_implicit_async_commit_wait": 1}
     mmac_annotations = {"tl.hcu_mmac_lit": 0, "trans_c": lts}
 
@@ -1563,10 +1565,6 @@ def test_b8_alt4_gemm_non_transposed(arch, tile_n, tile_k, lts):
         execution_backend="cython",
         pass_configs={tl.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True},
     )
-    if arch == "gfx938":
-        with pytest.raises(tvm.error.InternalError, match="cannot read the default MLS LDS packing"):
-            tl.compile(main, **compile_args)
-        return
     kernel = tl.compile(main, **compile_args)
     assert f"int8_t, 4, false, tl::hcu_target_enum::{arch}, int8_t, 8, 8," in kernel.get_kernel_source()
     if not torch.cuda.is_available() or torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != arch:

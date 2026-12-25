@@ -69,11 +69,9 @@ struct ds_read_format_traits {
 
   static constexpr ::tl::index_t Bits = mls_elem_bits_v<DataType>;
   static constexpr ::tl::index_t LdsPhysicalBits = LdsBits;
-  // Non-transposed Alt4 uses the same LDS packing as the Alt1 MLS writer.
-  static constexpr ::tl::index_t LdsAlt = !Trans && Alt == 4 ? 1 : Alt;
 
   using LdsTraits = mls_lds_desc_param_traits<LdsBlockSize, MlsTileSize, Bits,
-                                              LdsBits, LdsAlt, Trans, HcuArch>;
+                                              LdsBits, Alt, Trans, HcuArch>;
   using MlsAtom = typename LdsTraits::MlsAtom;
   using DsFormatInst = typename mls_ds_traits_with_target<
       MlsAtom, Bits, LdsBits, RegBits, Alt,
@@ -100,6 +98,33 @@ struct ds_read_format_traits {
                                 false>;
 
   static constexpr ::tl::index_t NumAccess = SFC::get_num_of_access();
+
+  TL_DEVICE static constexpr ::tl::index_t byte_offset(::tl::index_t mn,
+                                                       ::tl::index_t k) {
+    return mls_lds_physical_storage_traits<LdsBits>::
+        logical_offset_to_byte_offset(
+            LdsDesc.calculate_offset(::tl::make_multi_index(mn, k)));
+  }
+
+  // A slot boundary can change the physical delta for the same local read.
+  // Check full tiles at compile time. A slice can start at a runtime origin.
+  TL_DEVICE static constexpr bool can_use_warp_base(::tl::index_t mn,
+                                                    ::tl::index_t k) {
+    if (ReadBlockSizeMN != LdsTraits::BlockSizeMN ||
+        ReadBlockSizeK != LdsTraits::BlockSizeK)
+      return false;
+    const auto delta = byte_offset(mn, k);
+    for (::tl::index_t m = 0; m < WarpMN; ++m) {
+      for (::tl::index_t w = 0; w < WarpK; ++w) {
+        const auto base_mn = m * PerWarpMN;
+        const auto base_k = w * PerWarpK;
+        if (byte_offset(base_mn + mn, base_k + k) !=
+            byte_offset(base_mn, base_k) + delta)
+          return false;
+      }
+    }
+    return true;
+  }
 
   // Gemm layout: (ki, Mi) -> offset (ki * warp_rows + Mi) * vec_size
   // Matches gemm.h body_rr: a_ptr = A_local + (ki * warp_rows + Mi) * vec_size
@@ -163,12 +188,9 @@ ds_read_format_tensor(TL_LDS_ADDR DataType *smem_ptr, void *target,
   static_assert(DsFormatInst::kVectorLength == NumMMACPerRead * Traits::VecSize,
                 "DsFormatInst vector length must match mmac blocks * vec_size");
 
-  const ::tl::index_t warp_lds_byte_offset =
-      ::tl::mls::mls_lds_physical_storage_traits<Traits::LdsPhysicalBits>::
-          logical_offset_to_byte_offset(
-              Traits::LdsDesc.calculate_offset(::tl::make_multi_index(
-                  origin_mn + warp_mn_idx * Traits::PerWarpMN,
-                  origin_k + warp_k_idx * Traits::PerWarpK)));
+  const auto warp_mn = origin_mn + warp_mn_idx * Traits::PerWarpMN;
+  const auto warp_k = origin_k + warp_k_idx * Traits::PerWarpK;
+  const auto warp_base = Traits::byte_offset(warp_mn, warp_k);
   TL_LDS_ADDR uint8_t *smem_bytes =
       reinterpret_cast<TL_LDS_ADDR uint8_t *>(smem_ptr);
 
@@ -178,18 +200,18 @@ ds_read_format_tensor(TL_LDS_ADDR DataType *smem_ptr, void *target,
     constexpr auto mn_iter = idx.at(::tl::number<0>{});
     constexpr auto k_iter = idx.at(::tl::number<1>{});
 
-    // Immediate is relative to the warp base pointer. Relies on LdsDesc
-    // delta(w, local) == offset(local) for this access pattern; origin is
-    // folded only into the warp base pointer.
-    constexpr auto immed_offset =
-        ::tl::mls::mls_lds_physical_storage_traits<Traits::LdsPhysicalBits>::
-            logical_offset_to_byte_offset(
-                Traits::LdsDesc.calculate_offset(::tl::make_multi_index(
-                    mn_iter * DsFormatInst::kMN, k_iter * DsFormatInst::kK)));
+    constexpr auto mn = mn_iter * DsFormatInst::kMN;
+    constexpr auto k = k_iter * DsFormatInst::kK;
+    constexpr auto immed_offset = Traits::byte_offset(mn, k);
+    auto base = warp_base;
+    if constexpr (!Traits::can_use_warp_base(mn, k)) {
+      // Keep the immediate, but map the full logical coordinate first.
+      base = Traits::byte_offset(warp_mn + mn, warp_k + k) - immed_offset;
+    }
 
-    auto ret = DsFormatInst{}(reinterpret_cast<TL_LDS_ADDR DataType *>(
-                                  smem_bytes + warp_lds_byte_offset),
-                              ::tl::number<immed_offset>{});
+    auto ret = DsFormatInst{}(
+        reinterpret_cast<TL_LDS_ADDR DataType *>(smem_bytes + base),
+        ::tl::number<immed_offset>{});
     // Copy each ds_read atom at storage granularity so clang does not legalize
     // i8 `vec[j]` extracts. The supported atoms occupy 8B per lane.
     // Do not use const thread_buffer::get_as() on 8-bit types (union copy).

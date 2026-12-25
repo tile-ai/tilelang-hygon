@@ -985,6 +985,11 @@ def test_gemm_mls_f16_explicit_stage0(grouped):
         pytest.param(32, 32, 256, False, True, 32, 32, 128, 64, id="at_bn_16x128_multi_tile"),
         pytest.param(64, 64, 128, False, True, 64, 64, 128, 64, id="at_bn_64x128_multi_block"),
         pytest.param(64, 64, 256, False, True, 64, 64, 256, 64, id="at_bn_64x128_multi_k"),
+        pytest.param(48, 48, 256, False, True, 48, 48, 256, 64, id="at_bn_48x256_mn3_k2"),
+        pytest.param(16, 16, 384, False, True, 16, 16, 384, 64, id="at_bn_16x384_k3"),
+        pytest.param(32, 32, 384, False, True, 32, 32, 384, 128, id="at_bn_32x384_k3"),
+        pytest.param(32, 32, 512, False, True, 32, 32, 512, 256, id="at_bn_32x512_k4"),
+        pytest.param(64, 32, 512, False, True, 64, 32, 512, 256, id="at_bn_64x32x512_k4"),
     ],
 )
 def test_gemm_mls_fp8(M, N, K, trans_A, trans_B, block_M, block_N, block_K, num_threads):

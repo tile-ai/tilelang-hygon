@@ -195,23 +195,11 @@ int ResolveMlsConsumerMnAtom(bool from_mls, bool mls_trans, int block_mn,
                             tile_mn, tile_k, element_bits);
   }
 
-  // Keep GEMM consumer warp boundaries compatible with MLS atoms whose LDS
-  // layout is not additive across an arbitrary MN split.  The large b16/b8/b4
-  // atoms have 4KB discontinuities.  The packed-b4 128x16 fallback is also
-  // sensitive: ds_read_format folds the warp origin into its base and uses
-  // origin-zero immediates, so a 192-row consumer chunk cannot cross its
-  // 128-row atom boundary.  Apply the same rule to transposed counterparts.
-  const bool is_b16_4k =
-      element_bits == 16 &&
-      ((tile_mn == 64 && tile_k == 16) || (tile_mn == 16 && tile_k == 64));
-  const bool is_b8_4k =
-      element_bits == 8 &&
-      ((tile_mn == 128 && tile_k == 16) || (tile_mn == 16 && tile_k == 128));
-  const bool is_b4_partition_sensitive =
-      element_bits == 4 &&
-      (((tile_mn == 128 || tile_mn == 256) && tile_k == 16) ||
-       (tile_mn == 16 && (tile_k == 128 || tile_k == 256)));
-  return is_b16_4k || is_b8_4k || is_b4_partition_sensitive ? tile_mn : 0;
+  // Some LDS layouts require the warp partition to respect MN atom
+  // boundaries, including the packed B4 fallback without 4 KiB gaps.
+  const auto &tile = GetMlsTileConfig(target, tile_mn, tile_k, mls_trans,
+                                      element_bits, element_bits);
+  return tile.align_consumer_mn ? tile_mn : 0;
 }
 
 HcuMnPerWarp ComputeWarpPartitionHCU(const GemmWarpPolicyNode &policy, int M,

@@ -841,7 +841,9 @@ class GemmHCUMMAC(GemmBase):
                 B_local = T.alloc_local(emitter.local_elems_b(full_k=True), b_mls_local_dtype)
                 emitter.ldmatrix_mls_a(A_local, A_region)
                 emitter.ldmatrix_mls_b(B_local, B_region)
-                for ki in T.serial(0, inner_k):
+                # Both full-K fragments live in registers. Keep their MMAC
+                # indices constant to avoid dynamic register indexing.
+                for ki in T.unroll(0, inner_k):
                     emitter.mmac(A_local, B_local, C_buf, ki, trans_c=mmac_trans_c, clear_accum=clear_accum)
 
             return _Simplify(_gemm_mls_mls, inline_let=True)

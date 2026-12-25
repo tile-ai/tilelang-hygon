@@ -30,11 +30,15 @@ bool TargetSupportsHcuWdra(Target target);
 bool TargetSupportsHcuEBarrier(Target target);
 bool TargetSupportsHcuABarrier(Target target);
 bool TargetHasMmacLitLts(Target target);
-// Native MLS DS read instructions with interleave 2 or 4.
+// Exact native instruction queries use the dimensions in the ISA.
+bool TargetSupportsHcuMlsAlt(Target target, int src_bits, int width, int height,
+                             bool trans, int alt);
+bool TargetSupportsHcuDsReadAlt(Target target, int lds_bits, int rows, int cols,
+                                bool trans, int alt);
+// Aggregate DS query for callers without a producer descriptor.
 bool TargetSupportsHcuMlsDsReadInterleave(Target target, int element_bits,
                                           bool trans, int interleave);
 bool TargetSupportsHcuDsReadB8Alt4(Target target, bool trans);
-bool TargetSupportsHcuNonTransposedMlsB8Alt4(Target target);
 std::string GetHcuArchString(Target target);
 bool TargetHcuHasAsyncCopy(Target target);
 bool IsHCUEnableAutoAsyncCopyTarget(Target target);
