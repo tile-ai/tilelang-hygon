@@ -394,6 +394,7 @@ struct DsreadmFormatAttributeImpl_M32x32_B8_ALT2 {
 };
 
 // Two non-transposed Alt4 reads cover a logical 64x32 B8 tile.
+template <::tl::index_t PartRows>
 struct DsreadmFormatAttributeImpl_M64x32_B8_ALT4 {
   static constexpr ::tl::index_t kMN = 64;
   static constexpr ::tl::index_t kK = 32;
@@ -414,12 +415,13 @@ struct DsreadmFormatAttributeImpl_M64x32_B8_ALT4 {
                             ::tl::ext_vector_t<T, kVectorLength> &ret,
                             ::tl::number<offset>) const {
     auto *ptr = reinterpret_cast<TL_LDS_ADDR unsigned char *>(smem);
-    // Each instruction reads four K bytes per lane and per OC. Advance by
-    // four 64-byte LDS rows to get the upper half of each MMAC operand.
+    // The MLS packing determines the distance to the upper four K bytes
+    // of each MMAC operand, in 64-byte LDS rows.
     auto low = ::tl::bit_cast<::tl::int32x4_t>(
         __builtin_hcu_ds_read_matrix_format_u8(ptr, offset, 3, 1, 2));
-    auto high = ::tl::bit_cast<::tl::int32x4_t>(
-        __builtin_hcu_ds_read_matrix_format_u8(ptr, offset + 4 * kMN, 3, 1, 2));
+    auto high =
+        ::tl::bit_cast<::tl::int32x4_t>(__builtin_hcu_ds_read_matrix_format_u8(
+            ptr, offset + PartRows * kMN, 3, 1, 2));
     // Form each MMAC operand as a 64-bit register pair.
     using PairVector = ::tl::ext_vector_t<uint64_t, 4>;
     auto pack = [](int lo, int hi) {

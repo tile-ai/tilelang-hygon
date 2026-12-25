@@ -8,7 +8,6 @@
 #include "hcu/op/gemm_partition.h"
 #include "hcu/target_utils.h"
 #include "hcu/utils/async_copy_utils.h"
-#include "hcu/utils/load_warp_partition.h"
 #include "hcu/utils/mls_boundary.h"
 #include "hcu/utils/mls_gemm_dep.h"
 #include "layout/layout.h"
@@ -18,6 +17,7 @@
 #include "transform/common/pipeline_utils.h"
 #include <algorithm>
 #include <optional>
+#include <string_view>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/builtin.h>
@@ -99,12 +99,9 @@ static int64_t DTypeStorageBits(DataType dtype) {
 Optional<Integer> TryGetMlsDstActualSizeBytes(const Buffer &dst,
                                               int mls_tile_mn, int mls_tile_k,
                                               bool trans, Target target,
-                                              int lds_physical_bits) {
-  const auto hcu_arch = TargetIsHCU(target) ? GetHcuArchString(target) : "";
-  if (!TargetIsHCU(target) ||
-      (hcu_arch != "gfx946" && hcu_arch != "gfx948" && hcu_arch != "gfx938" &&
-       hcu_arch != "gfx92a") ||
-      dst->shape.size() < 2) {
+                                              int lds_physical_bits,
+                                              int writer_alt) {
+  if (!TargetIsHCU(target) || dst->shape.size() < 2) {
     return std::nullopt;
   }
 
@@ -137,81 +134,29 @@ Optional<Integer> TryGetMlsDstActualSizeBytes(const Buffer &dst,
   const int64_t bits_per_elem = DTypeStorageBits(dst->dtype);
   const int64_t physical_bits_per_elem =
       lds_physical_bits > 0 ? lds_physical_bits : bits_per_elem;
-  int64_t packed_bytes = -1;
-
-  auto elements_to_bytes = [&](int64_t elements) {
-    return CeilDiv(elements * physical_bits_per_elem, 8);
-  };
-
-  auto packed_bytes_for_4k_slots = [](int64_t contiguous_tiles,
-                                      int64_t payload_bytes) {
-    constexpr int64_t kSlotStrideBytes = 4096;
-    constexpr int64_t kSlotsPerGroup = 4;
-    if (contiguous_tiles <= 0) {
-      return int64_t{0};
-    }
-    const int64_t groups = CeilDiv(contiguous_tiles, kSlotsPerGroup);
-    const int64_t last_group_tiles =
-        contiguous_tiles - (groups - 1) * kSlotsPerGroup;
-    return (groups - 1) * (kSlotStrideBytes + kSlotsPerGroup * payload_bytes) +
-           kSlotStrideBytes + last_group_tiles * payload_bytes;
-  };
-
-  auto packed_bytes_for_padded_k_slot_groups = [&](int64_t payload_bytes) {
-    constexpr int64_t kSlotStrideBytes = 4096;
-    constexpr int64_t kSlotsPerGroup = 4;
-    const int64_t groups_per_mn = CeilDiv(tile_issue_k, kSlotsPerGroup);
-    return tile_issue_mn * groups_per_mn *
-           (kSlotStrideBytes + kSlotsPerGroup * payload_bytes);
-  };
-
-  if (dst->dtype.bits() == 4 && physical_bits_per_elem == 8) {
-    packed_bytes = elements_to_bytes(logical_elements);
-  } else if (dst->dtype.bits() == 16 && trans && mls_tile_mn == 16 &&
-             mls_tile_k == 64) {
-    packed_bytes = packed_bytes_for_4k_slots(
-        tile_issue_mn * tile_issue_k,
-        elements_to_bytes(mls_tile_mn * (mls_tile_k / 2)));
-  } else if (dst->dtype.bits() == 16 && !trans && mls_tile_mn == 64 &&
-             mls_tile_k == 16) {
-    const int64_t payload_bytes =
-        elements_to_bytes((mls_tile_mn / 2) * mls_tile_k);
-    packed_bytes = tile_issue_k > 4
-                       ? packed_bytes_for_padded_k_slot_groups(payload_bytes)
-                       : packed_bytes_for_4k_slots(tile_issue_mn * tile_issue_k,
-                                                   payload_bytes);
-  } else if (dst->dtype.bits() == 8 && !trans && mls_tile_mn == 128 &&
-             mls_tile_k == 16) {
-    const int64_t payload_bytes =
-        elements_to_bytes((mls_tile_mn / 2) * mls_tile_k);
-    packed_bytes = tile_issue_k > 4
-                       ? packed_bytes_for_padded_k_slot_groups(payload_bytes)
-                       : packed_bytes_for_4k_slots(tile_issue_mn * tile_issue_k,
-                                                   payload_bytes);
-  } else if (dst->dtype.bits() == 8 && trans && mls_tile_mn == 16 &&
-             mls_tile_k == 128) {
-    packed_bytes = packed_bytes_for_4k_slots(
-        tile_issue_mn * tile_issue_k,
-        elements_to_bytes(mls_tile_mn * (mls_tile_k / 2)));
-  } else if (dst->dtype.bits() == 4 && !trans && mls_tile_mn == 256 &&
-             mls_tile_k == 16) {
-    const int64_t payload_bytes =
-        elements_to_bytes((mls_tile_mn / 2) * mls_tile_k);
-    packed_bytes = tile_issue_k > 4
-                       ? packed_bytes_for_padded_k_slot_groups(payload_bytes)
-                       : packed_bytes_for_4k_slots(tile_issue_mn * tile_issue_k,
-                                                   payload_bytes);
-  } else if (dst->dtype.bits() == 4 && trans && mls_tile_mn == 16 &&
-             mls_tile_k == 256) {
-    packed_bytes = packed_bytes_for_4k_slots(
-        tile_issue_mn * tile_issue_k,
-        elements_to_bytes(mls_tile_mn * (mls_tile_k / 2)));
-  } else if (dst->dtype.bits() == 4 && physical_bits_per_elem == 4) {
-    packed_bytes = elements_to_bytes(logical_elements);
-  }
-
-  if (packed_bytes <= 0) {
-    return std::nullopt;
+  const auto &config =
+      GetMlsTileConfig(target, mls_tile_mn, mls_tile_k, trans,
+                       dst->dtype.is_float4() ? 4 : physical_bits_per_elem,
+                       physical_bits_per_elem);
+  ICHECK(config.SupportsWriterAlt(target, writer_alt))
+      << "Unsupported MLS writer Alt" << writer_alt << " on "
+      << GetHcuArchString(target);
+  const auto &layout = config.GetWriterLayout(writer_alt);
+  const int64_t slots = layout.slots_per_part;
+  int64_t packed_bytes = CeilDiv(logical_elements * physical_bits_per_elem, 8);
+  if (slots > 0) {
+    const int64_t payload_bytes = CeilDiv(
+        mls_tile_mn * mls_tile_k * physical_bits_per_elem, 8 * layout.parts);
+    const int64_t inner = trans ? tile_issue_mn : tile_issue_k;
+    const int64_t outer = trans ? tile_issue_k : tile_issue_mn;
+    const int64_t padded_inner = CeilDiv(inner, slots) * slots;
+    // Match the descriptor's stride between K (trans) or MN (non-trans)
+    // issues. Only the last part of the last group can omit trailing slots.
+    const bool compact = layout.pack_outer && slots % inner == 0;
+    const int64_t stride = compact ? inner : padded_inner;
+    const int64_t end = (outer - 1) * stride + inner;
+    const int64_t groups = CeilDiv(end, slots);
+    packed_bytes = (end + (layout.parts - 1) * groups * slots) * payload_bytes;
   }
 
   // MergeSharedMemoryAllocations uses dtype.bytes(), which rounds packed b4
@@ -242,15 +187,18 @@ static Integer MlsDstActualPlaneExtentElems(const Buffer &dst,
                  (leading_count * bits_per_elem));
 }
 
-Optional<PrimExpr> TryGetMlsPackedLeadingElemOffset(
-    const Buffer &buffer, const Array<Range> &ranges, int mls_tile_mn,
-    int mls_tile_k, bool trans, Target target, int lds_physical_bits) {
+Optional<PrimExpr>
+TryGetMlsPackedLeadingElemOffset(const Buffer &buffer,
+                                 const Array<Range> &ranges, int mls_tile_mn,
+                                 int mls_tile_k, bool trans, Target target,
+                                 int lds_physical_bits, int writer_alt) {
   if (ranges.size() <= 2 || buffer->shape.size() != ranges.size()) {
     return std::nullopt;
   }
 
-  auto actual_size_bytes = TryGetMlsDstActualSizeBytes(
-      buffer, mls_tile_mn, mls_tile_k, trans, target, lds_physical_bits);
+  auto actual_size_bytes =
+      TryGetMlsDstActualSizeBytes(buffer, mls_tile_mn, mls_tile_k, trans,
+                                  target, lds_physical_bits, writer_alt);
   if (!actual_size_bytes) {
     return std::nullopt;
   }
@@ -404,100 +352,175 @@ TileOperator MatrixStoreNode::Clone() const {
 
 namespace {
 
-struct MlsTileConfig {
-  int tile_mn;
-  int tile_k;
-  bool require_no_repeat;
+// Match the MLS atom dispatcher. The order within a direction and data type
+// is the load preference. Packed FP4 is tried before the B8 fallback.
+using Targets = std::initializer_list<const char *>;
+constexpr Targets kGfx938 = {"gfx938"};
+constexpr Targets kGfx946_948 = {"gfx946", "gfx948"};
+constexpr Targets kGfx92a_946_948 = {"gfx92a", "gfx946", "gfx948"};
+constexpr Targets kAll = {"gfx938", "gfx92a", "gfx946", "gfx948"};
+
+// Pair the writer and reader used by the device templates. Native support
+// for both instructions is checked in target_utils.cc.
+// Columns: logical Alt, MLS Alt, native DS {rows, cols, Alt}, logical MN/K,
+// then optional slots per part, parts and cross-axis packing.
+constexpr MlsLdsLayout k4KSlots{4, 2, true};
+using Formats = std::initializer_list<MlsFormat>;
+// Standalone B16 reads partition the logical fragment into 16x32 tiles
+// even when a transposed Alt2 instruction returns a 32x16 native fragment.
+constexpr Formats kB16Trans = {{1, 1, {32, 16, 1}, {16, 32}},
+                               {2, 1, {16, 32, 2}, {16, 32}}};
+constexpr Formats kB16NonTrans = {{1, 1, {32, 16, 1}, {32, 16}},
+                                  {2, 1, {32, 16, 2}, {32, 16}}};
+constexpr Formats kB8Trans = {{1, 1, {64, 16, 1}, {16, 64}},
+                              {2, 1, {32, 32, 2}, {32, 32}}};
+constexpr Formats kB8NonTrans = {{1, 1, {32, 32, 1}, {32, 32}},
+                                 {2, 1, {32, 32, 2}, {32, 32}},
+                                 {4, 1, {64, 16, 4}, {64, 32}}};
+
+constexpr auto kDistinct = hcu::LoadWarpRepeatPolicy::kDisallow;
+constexpr auto kRepeat = hcu::LoadWarpRepeatPolicy::kAllow;
+
+// Targets, source/LDS bits, trans, tile MN/K, warp repeat policy,
+// consumer MN alignment and supported formats. An absent Alt is unsupported.
+// clang-format off
+constexpr MlsTileConfig kMlsTileConfigTable[] = {
+    // B16
+    {kGfx938, 16, 16, true, 16, 64, kDistinct, true,
+     {{1, 1, {32, 16, 1}, {16, 32}}, {2, 2, {16, 32, 2}, {16, 32}, {2, 2}}}},
+    {kGfx92a_946_948, 16, 16, true, 16, 64, kDistinct, true,
+     {{1, 1, {32, 16, 1}, {16, 32}, k4KSlots}, {2, 1, {16, 32, 2}, {16, 32}, k4KSlots}}},
+    {kAll, 16, 16, true, 32, 32, kDistinct, false, kB16Trans},
+    {kAll, 16, 16, true, 16, 32, kRepeat, false, kB16Trans},
+    {kGfx938, 16, 16, false, 64, 16, kDistinct, true, kB16NonTrans},
+    {kGfx92a_946_948, 16, 16, false, 64, 16, kDistinct, true,
+     {{1, 1, {32, 16, 1}, {32, 16}, k4KSlots}, {2, 1, {32, 16, 2}, {32, 16}, k4KSlots}}},
+    {kAll, 16, 16, false, 32, 32, kDistinct, false, kB16NonTrans},
+    {kAll, 16, 16, false, 32, 16, kRepeat, false, kB16NonTrans},
+
+    // gfx938 B8. Transposed Alt4 combines two native Alt2 reads.
+    {kGfx938, 8, 8, true, 16, 128, kDistinct, true,
+     {{1, 1, {64, 16, 1}, {16, 64}},
+      {2, 2, {32, 32, 2}, {32, 32}, {2, 2}},
+      {4, 4, {32, 32, 2}, {64, 32}, {4, 4}}}},
+    {kGfx938, 8, 8, true, 32, 64, kDistinct, false,
+     {{1, 1, {64, 16, 1}, {16, 64}},
+      {2, 1, {32, 32, 2}, {32, 32}},
+      {4, 4, {32, 32, 2}, {64, 32}, {2, 2}}}},
+    {kGfx938, 8, 8, true, 16, 64, kRepeat, false,
+     {{1, 1, {64, 16, 1}, {16, 64}},
+      {2, 1, {32, 32, 2}, {32, 32}},
+      {4, 4, {32, 32, 2}, {64, 32}, {4, 2}}}},
+    {kGfx938, 8, 8, false, 128, 16, kDistinct, true,
+     {{1, 1, {32, 32, 1}, {32, 32}, {2, 2}},
+      {2, 2, {32, 32, 2}, {32, 32}, {2, 4}},
+      {4, 4, {64, 16, 4}, {64, 32}, {2, 4}}}},
+    {kGfx938, 8, 8, false, 64, 32, kDistinct, false,
+     {{1, 1, {32, 32, 1}, {32, 32}},
+      {2, 2, {32, 32, 2}, {32, 32}},
+      {4, 4, {64, 16, 4}, {64, 32}}}},
+    {kGfx938, 8, 8, false, 64, 16, kRepeat, false,
+     {{1, 1, {32, 32, 1}, {32, 32}},
+      {2, 2, {32, 32, 2}, {32, 32}, {2, 2}},
+      {4, 4, {64, 16, 4}, {64, 32}, {2, 2}}}},
+
+    // gfx92a, gfx946 and gfx948 share B8 atoms and use default MLS packing.
+    {kGfx92a_946_948, 8, 8, true, 16, 128, kDistinct, true,
+     {{1, 1, {64, 16, 1}, {16, 64}, k4KSlots}, {2, 1, {32, 32, 2}, {32, 32}, k4KSlots}}},
+    {kGfx92a_946_948, 8, 8, true, 32, 64, kDistinct, false,
+     {{1, 1, {64, 16, 1}, {16, 64}},
+      {2, 1, {32, 32, 2}, {32, 32}},
+      {4, 1, {32, 32, 4}, {64, 32}}}},
+    {kGfx92a_946_948, 8, 8, true, 16, 64, kRepeat, false, kB8Trans},
+    {kGfx92a_946_948, 8, 8, false, 128, 16, kDistinct, true,
+     {{1, 1, {32, 32, 1}, {32, 32}, k4KSlots}, {2, 1, {32, 32, 2}, {32, 32}, k4KSlots},
+      {4, 1, {64, 16, 4}, {64, 32}, k4KSlots}}},
+    {kGfx92a_946_948, 8, 8, false, 64, 32, kDistinct, false, kB8NonTrans},
+    {kGfx92a_946_948, 8, 8, false, 64, 16, kRepeat, false, kB8NonTrans},
+
+    // B4 and FP4 with B8 storage
+    {kGfx946_948, 4, 4, true, 16, 256, kRepeat, true, {{1, 1, {128, 16, 1}, {16, 128}, k4KSlots}}},
+    {kGfx946_948, 4, 4, true, 16, 128, kRepeat, true, {{1, 1, {64, 32, 1}, {32, 64}}}},
+    {kGfx946_948, 4, 4, false, 256, 16, kRepeat, true, {{1, 1, {32, 64, 1}, {32, 64}, k4KSlots}}},
+    {kGfx946_948, 4, 4, false, 128, 16, kRepeat, true, {{1, 1, {32, 64, 1}, {32, 64}}}},
+    {kGfx92a_946_948, 4, 8, true, 16, 64, kRepeat, false, {{1, 1, {64, 16, 1}, {16, 64}}}},
+    {kGfx92a_946_948, 4, 8, false, 64, 16, kRepeat, false, {{1, 1, {32, 32, 1}, {32, 32}}}},
+
+    // B32
+    {kGfx92a_946_948, 32, 32, true, 16, 16, kRepeat, false, {{1, 1, {16, 16, 1}, {16, 16}}}},
+    {kGfx92a_946_948, 32, 32, false, 16, 16, kRepeat, false, {{1, 1, {16, 16, 1}, {16, 16}}}},
 };
+// clang-format on
 
-struct MlsTileConfigSet {
-  int elem_bits;
-  const MlsTileConfig *trans;
-  int trans_count;
-  const MlsTileConfig *non_trans;
-  int non_trans_count;
-};
-
-template <int N> constexpr int ArraySize(const MlsTileConfig (&)[N]) {
-  return N;
-}
-
-constexpr MlsTileConfig kMlsTileConfigsB16Trans[] = {
-    {16, 64, true},
-    {32, 32, true},
-    {16, 32, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB16NonTrans[] = {
-    {64, 16, true},
-    {32, 32, true},
-    {32, 16, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB8Trans[] = {
-    {16, 128, true},
-    {32, 64, true},
-    {16, 64, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB8NonTrans[] = {
-    {128, 16, true},
-    {64, 32, true},
-    {64, 16, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB4Trans[] = {
-    {16, 256, false},
-    {16, 128, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB4NonTrans[] = {
-    {256, 16, false},
-    {128, 16, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsFp4B8Trans[] = {
-    {16, 64, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsFp4B8NonTrans[] = {
-    {64, 16, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB32Trans[] = {
-    {16, 16, false},
-};
-
-constexpr MlsTileConfig kMlsTileConfigsB32NonTrans[] = {
-    {16, 16, false},
-};
-
-constexpr MlsTileConfigSet kMlsTileConfigTable[] = {
-    {4, kMlsTileConfigsB4Trans, ArraySize(kMlsTileConfigsB4Trans),
-     kMlsTileConfigsB4NonTrans, ArraySize(kMlsTileConfigsB4NonTrans)},
-    {8, kMlsTileConfigsB8Trans, ArraySize(kMlsTileConfigsB8Trans),
-     kMlsTileConfigsB8NonTrans, ArraySize(kMlsTileConfigsB8NonTrans)},
-    {16, kMlsTileConfigsB16Trans, ArraySize(kMlsTileConfigsB16Trans),
-     kMlsTileConfigsB16NonTrans, ArraySize(kMlsTileConfigsB16NonTrans)},
-    {32, kMlsTileConfigsB32Trans, ArraySize(kMlsTileConfigsB32Trans),
-     kMlsTileConfigsB32NonTrans, ArraySize(kMlsTileConfigsB32NonTrans)},
-};
-
-const MlsTileConfigSet &GetMlsTileConfigSet(int elem_bits, Target target) {
-  if (elem_bits == 4) {
-    ICHECK(UsesGfx946MlsCompat(GetHcuArchString(target)))
-        << "b4 matrix_load is only supported on gfx946/gfx948";
-  }
-  for (const auto &config_set : kMlsTileConfigTable) {
-    if (config_set.elem_bits == elem_bits) {
-      return config_set;
-    }
-  }
-  LOG(FATAL) << "matrix_load unsupported element bitwidth: " << elem_bits;
-  return kMlsTileConfigTable[0];
+bool MatchesMlsTile(const MlsTileConfig &tile, std::string_view arch,
+                    bool trans, int src_bits, int lds_bits, int tile_mn,
+                    int tile_k) {
+  return tile.trans == trans && tile.src_bits == src_bits &&
+         (!lds_bits || tile.lds_bits == lds_bits) &&
+         (!tile_mn || (tile.tile_mn == tile_mn && tile.tile_k == tile_k)) &&
+         std::find(tile.targets.begin(), tile.targets.end(), arch) !=
+             tile.targets.end();
 }
 
 } // namespace
+
+bool MlsTileConfig::SupportsWriterAlt(Target target, int writer_alt) const {
+  const int width = trans ? tile_k : tile_mn;
+  const int height = trans ? tile_mn : tile_k;
+  return TargetSupportsHcuMlsAlt(target, src_bits, width, height, trans,
+                                 writer_alt);
+}
+
+const MlsFormat *MlsTileConfig::FindReadFormat(Target target,
+                                               int read_alt) const {
+  for (const auto &format : formats) {
+    if (format.read_alt == read_alt &&
+        SupportsWriterAlt(target, format.writer_alt) &&
+        TargetSupportsHcuDsReadAlt(target, lds_bits, format.ds.rows,
+                                   format.ds.cols, trans, format.ds.alt))
+      return &format;
+  }
+  return nullptr;
+}
+
+const MlsFormat &MlsTileConfig::GetReadFormat(Target target,
+                                              int read_alt) const {
+  const auto *format = FindReadFormat(target, read_alt);
+  ICHECK(format) << "Unsupported DS read for MLS tile " << tile_mn << "x"
+                 << tile_k << " B" << lds_bits << " trans=" << trans << " Alt"
+                 << read_alt << " on " << GetHcuArchString(target);
+  return *format;
+}
+
+const MlsLdsLayout &MlsTileConfig::GetWriterLayout(int writer_alt) const {
+  // Several logical reads may use the same MLS packing.
+  const auto it = std::find_if(formats.begin(), formats.end(),
+                               [writer_alt](const MlsFormat &format) {
+                                 return format.writer_alt == writer_alt;
+                               });
+  ICHECK(it != formats.end())
+      << "Unsupported MLS writer Alt" << writer_alt << " for tile " << tile_mn
+      << "x" << tile_k << " B" << lds_bits << " trans=" << trans;
+  return it->layout;
+}
+
+const MlsTileConfig &GetMlsTileConfig(Target target, int tile_mn, int tile_k,
+                                      bool trans, int src_bits, int lds_bits) {
+  const auto arch = GetHcuArchString(target);
+  ICHECK(tile_mn > 0 && tile_k > 0 && lds_bits > 0);
+  const MlsTileConfig *selected = nullptr;
+  for (const auto &tile : kMlsTileConfigTable) {
+    if (MatchesMlsTile(tile, arch, trans, src_bits, lds_bits, tile_mn,
+                       tile_k)) {
+      selected = &tile;
+      break;
+    }
+  }
+  ICHECK(selected) << "Unsupported MLS tile " << tile_mn << "x" << tile_k
+                   << " trans=" << trans << " src_bits=" << src_bits
+                   << " lds_bits=" << lds_bits << " on " << arch;
+  return *selected;
+}
 
 std::pair<int64_t, int64_t> MlsBlockDims(const Buffer &buf, bool mls_trans) {
   ICHECK(buf->shape.size() >= 2);
@@ -532,88 +555,43 @@ int MlsScopedWarpIdOffset(const Range &thread_bounds, Target target) {
  * otherwise). Leftover warps go to the non-major axis; if that axis is already
  * full, extra warps repeat the same non-major tiles.
  */
-void ComputeMlsWarpPartition(bool trans, int block_mn, int block_k,
-                             int block_size, Target target, int elem_bits,
-                             int &warp_mn, int &warp_k, int &mls_tile_mn,
-                             int &mls_tile_k, int requested_lds_bits,
-                             int requested_tile_mn, int requested_tile_k) {
-  int num_warps = block_size / TargetHcuGetWarpSize(target);
+const MlsFormat &ComputeMlsWarpPartition(
+    bool trans, int block_mn, int block_k, int block_size, Target target,
+    int elem_bits, int &warp_mn, int &warp_k, int &mls_tile_mn, int &mls_tile_k,
+    int requested_lds_bits, int requested_tile_mn, int requested_tile_k,
+    int read_alt,
+    const std::function<bool(const MlsTileConfig &, const MlsFormat &)>
+        &accept_tile) {
+  const int num_warps = block_size / TargetHcuGetWarpSize(target);
   ICHECK(num_warps >= 1) << "num_warps must be >= 1";
   ICHECK((requested_tile_mn == 0) == (requested_tile_k == 0))
       << "MLS descriptor requires both tile dimensions";
-  auto try_config = [&](const MlsTileConfig &config) -> bool {
-    int tile_mn = config.tile_mn;
-    int tile_k = config.tile_k;
-    if (requested_tile_mn != 0 &&
-        (tile_mn != requested_tile_mn || tile_k != requested_tile_k))
-      return false;
-    const auto repeat_policy = config.require_no_repeat
-                                   ? hcu::LoadWarpRepeatPolicy::kDisallow
-                                   : hcu::LoadWarpRepeatPolicy::kAllow;
-    if (!hcu::TryComputeLoadWarpPartition(trans, block_mn, block_k, num_warps,
-                                          tile_mn, tile_k, repeat_policy,
-                                          warp_mn, warp_k))
-      return false;
-    mls_tile_mn = tile_mn;
-    mls_tile_k = tile_k;
-    return true;
-  };
-
-  auto try_configs = [&](const MlsTileConfig *configs, int config_count) {
-    for (int i = 0; i < config_count; ++i) {
-      if (try_config(configs[i]))
-        return true;
-    }
-    return false;
-  };
-
-  if (elem_bits == 4) {
-    ICHECK(requested_lds_bits == 0 || requested_lds_bits == 4 ||
-           requested_lds_bits == 8)
-        << "FP4 matrix_load requested LDS bits must be 0/4/8, got "
-        << requested_lds_bits;
-    const std::string arch = GetHcuArchString(target);
-    if (requested_lds_bits != 8 && UsesGfx946MlsCompat(arch)) {
-      const MlsTileConfig *b4_configs =
-          trans ? kMlsTileConfigsB4Trans : kMlsTileConfigsB4NonTrans;
-      int b4_config_count = trans ? ArraySize(kMlsTileConfigsB4Trans)
-                                  : ArraySize(kMlsTileConfigsB4NonTrans);
-      if (try_configs(b4_configs, b4_config_count)) {
-        return;
-      }
-    } else if (!UsesGfx946MlsCompat(arch)) {
-      ICHECK_EQ(arch, "gfx92a")
-          << "b4 matrix_load is only supported on gfx946/gfx948; fp4 b8 LDS "
-             "fallback is supported on gfx92a/gfx946/gfx948";
-    }
-    if (requested_lds_bits == 4) {
-      LOG(FATAL) << "No packed-b4 MLS tile config for trans=" << trans
-                 << " block_mn=" << block_mn << " block_k=" << block_k
-                 << " num_warps=" << num_warps << " target=" << arch;
-    }
-    const MlsTileConfig *fp4_b8_configs =
-        trans ? kMlsTileConfigsFp4B8Trans : kMlsTileConfigsFp4B8NonTrans;
-    int fp4_b8_config_count = trans ? ArraySize(kMlsTileConfigsFp4B8Trans)
-                                    : ArraySize(kMlsTileConfigsFp4B8NonTrans);
-    if (try_configs(fp4_b8_configs, fp4_b8_config_count)) {
-      return;
-    }
-  } else {
-    const MlsTileConfigSet &config_set = GetMlsTileConfigSet(elem_bits, target);
-    const MlsTileConfig *configs =
-        trans ? config_set.trans : config_set.non_trans;
-    int config_count =
-        trans ? config_set.trans_count : config_set.non_trans_count;
-    if (try_configs(configs, config_count)) {
-      return;
-    }
+  const auto arch = GetHcuArchString(target);
+  const MlsFormat *selected = nullptr;
+  for (const auto &tile : kMlsTileConfigTable) {
+    if (!MatchesMlsTile(tile, arch, trans, elem_bits, requested_lds_bits,
+                        requested_tile_mn, requested_tile_k))
+      continue;
+    const auto *format = tile.FindReadFormat(target, read_alt);
+    if (!format ||
+        !hcu::TryComputeLoadWarpPartition(
+            trans, block_mn, block_k, num_warps, tile.tile_mn, tile.tile_k,
+            tile.repeat_policy, warp_mn, warp_k) ||
+        (accept_tile && !accept_tile(tile, *format)))
+      continue;
+    mls_tile_mn = tile.tile_mn;
+    mls_tile_k = tile.tile_k;
+    selected = format;
+    break;
   }
-  ICHECK(false) << "No valid MLS tile config for "
-                << (trans ? "trans" : "non-trans") << ": block_mn=" << block_mn
-                << " block_k=" << block_k << " num_warps=" << num_warps
-                << " elem_bits=" << elem_bits
-                << " requested_tile=" << requested_tile_mn << "x"
-                << requested_tile_k;
+  ICHECK(selected) << "No valid MLS tile config for "
+                   << (trans ? "trans" : "non-trans")
+                   << ": block_mn=" << block_mn << " block_k=" << block_k
+                   << " num_warps=" << num_warps << " elem_bits=" << elem_bits
+                   << " lds_bits=" << requested_lds_bits
+                   << " requested_tile=" << requested_tile_mn << "x"
+                   << requested_tile_k << " Alt" << read_alt << " on " << arch;
+  return *selected;
 }
 
 LayoutMap MatrixLoadNode::InferLayout(const LayoutInferArgs &T,
@@ -664,24 +642,20 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
   int tile_mn, tile_k, warp_m, warp_k;
   const bool src_fp4 = src->dtype.is_float4();
   const int requested_lds_bits = dst->dtype.bits();
-  int requested_mn = 0, requested_k = 0;
+  int requested_mn = 0, requested_k = 0, writer_alt = 1;
   if (lds_descriptor_.defined()) {
     const auto &desc = lds_descriptor_.value();
     ICHECK_EQ(desc->trans, mls_trans);
     ICHECK_EQ(desc->physical_bits, requested_lds_bits);
     requested_mn = desc->tile_mn;
     requested_k = desc->tile_k;
+    writer_alt = desc->alt;
   }
   ICHECK(!src_fp4 || src->dtype.is_float4_e2m1fn())
       << "matrix_load global FP4 source must use packed float4_e2m1fn, got "
       << src->dtype;
   ICHECK(!src_fp4 || dst->dtype.is_float4())
       << "matrix_load FP4 destination must be packed or unpacked FP4, got "
-      << dst->dtype;
-  ICHECK(!src_fp4 || GetHcuArchString(T.target) != "gfx92a" ||
-         dst->dtype.is_float4_e2m1_unpacked())
-      << "gfx92a FP4 matrix_load destination must use "
-         "float4_e2m1_unpacked, got "
       << dst->dtype;
   ComputeMlsWarpPartition(
       mls_trans, static_cast<int>(block_mn), static_cast<int>(block_k),
@@ -727,7 +701,7 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
   std::stringstream ss;
   ss << "tl::mls::mls_load_tile<tl::sequence<" << block_mn << ", " << block_k
      << ">, tl::sequence<" << tile_mn << ", " << tile_k << ">, " << warp_m
-     << ", " << warp_k << ", " << dtype_str << ", 1, "
+     << ", " << warp_k << ", " << dtype_str << ", " << writer_alt << ", "
      << (mls_trans ? "true" : "false")
      << ", tl::hcu_target_enum::" << GetHcuArchString(T.target) << ", "
      << lds_physical_bits << ", "
@@ -736,11 +710,21 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
      << ", "
      << MlsResolveBoundary(mn_boundary, block_mn_base, mn_length_raw, block_mn,
                            analyzer);
-  if (bypass_l1_ || mls_resource_axis_ != 0)
-    ss << ", " << (bypass_l1_ ? "true" : "false");
+  // The axis without a resource supplies a signed 10-bit element offset.
+  // Leave the choice to hoisting when either axis can encode the last issue.
+  constexpr int kMaxMoffset = 511;
+  std::optional<bool> resource_is_k;
   if (mls_resource_axis_ != 0) {
-    const bool resource_is_k = (mls_resource_axis_ == -1) == mls_trans;
-    ss << ", tl::mls::mls_resource_axis::" << (resource_is_k ? "k" : "mn");
+    resource_is_k = (mls_resource_axis_ == -1) == mls_trans;
+  } else if (block_k - warp_k * tile_k > kMaxMoffset) {
+    resource_is_k = true;
+  } else if (block_mn - warp_m * tile_mn > kMaxMoffset) {
+    resource_is_k = false;
+  }
+  if (bypass_l1_ || resource_is_k.has_value())
+    ss << ", " << (bypass_l1_ ? "true" : "false");
+  if (resource_is_k.has_value()) {
+    ss << ", tl::mls::mls_resource_axis::" << (*resource_is_k ? "k" : "mn");
   }
   ss << ">";
 
@@ -780,7 +764,7 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
         << dst_buf->shape.size() << " vs region rank=" << dr;
     if (auto packed_offset = TryGetMlsPackedLeadingElemOffset(
             dst_buf, this->dst_ranges, tile_mn, tile_k, mls_trans, T.target,
-            lds_physical_bits)) {
+            lds_physical_bits, writer_alt)) {
       dst_leading_elem_offset = packed_offset.value();
     } else {
       Array<PrimExpr> dst_idx_leading;
@@ -798,8 +782,9 @@ Stmt MatrixLoadNode::Lower(const LowerArgs &T,
     }
   }
 
-  Optional<Integer> actual_size_bytes = TryGetMlsDstActualSizeBytes(
-      dst_buf, tile_mn, tile_k, mls_trans, T.target, lds_physical_bits);
+  Optional<Integer> actual_size_bytes =
+      TryGetMlsDstActualSizeBytes(dst_buf, tile_mn, tile_k, mls_trans, T.target,
+                                  lds_physical_bits, writer_alt);
   PrimExpr dst_plane_extent = dst_buf->shape[dr - 2] * dst_buf->shape[dr - 1];
   if (actual_size_bytes) {
     dst_plane_extent =

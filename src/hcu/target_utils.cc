@@ -10,6 +10,8 @@
 #include <tvm/target/target_kind.h>
 #include <tvm/tirx/expr.h>
 
+#include <algorithm>
+#include <initializer_list>
 #include <set>
 #include <string>
 
@@ -36,33 +38,19 @@ std::string GetMcpu(Target target) {
   return Downcast<ffi::String>(target->attrs.at("mcpu"));
 }
 
-struct HcuDsReadInterleaves {
-  unsigned non_transposed;
-  unsigned transposed;
-};
-
 struct HcuMatrixCapabilities {
   const char *mcpu;
-  HcuDsReadInterleaves b8;
-  HcuDsReadInterleaves b16;
-  // Non-transposed B8 Alt4 can read the default Alt1 MLS LDS packing.
-  bool b8_alt4_non_transposed_mls;
   // The LLVM MMAC instruction family exposes both LIT and LTS controls.
   bool mmac_lit_lts;
 };
 
-constexpr unsigned kAlt2 = 1U << 2;
-constexpr unsigned kAlt4 = 1U << 4;
-constexpr HcuDsReadInterleaves kBothAlt2{kAlt2, kAlt2};
-constexpr HcuDsReadInterleaves kBothAlt2Alt4{kAlt2 | kAlt4, kAlt2 | kAlt4};
-
 const HcuMatrixCapabilities *LookupHcuMatrixCapabilities(Target target) {
-  // The availability of a DS format is independent of the MMAC switches.
+  // MMAC controls are independent of the per-instruction MLS and DS formats.
   static constexpr HcuMatrixCapabilities caps[] = {
-      {"gfx938", {kAlt2 | kAlt4, kAlt2}, kBothAlt2, false, true},
-      {"gfx92a", kBothAlt2Alt4, kBothAlt2, true, false},
-      {"gfx946", kBothAlt2Alt4, kBothAlt2, true, true},
-      {"gfx948", kBothAlt2Alt4, kBothAlt2, true, true},
+      {"gfx938", true},
+      {"gfx92a", false},
+      {"gfx946", true},
+      {"gfx948", true},
   };
   if (!TargetIsHCU(target) || !TargetHasMcpu(target))
     return nullptr;
@@ -72,6 +60,82 @@ const HcuMatrixCapabilities *LookupHcuMatrixCapabilities(Target target) {
       return &entry;
   }
   return nullptr;
+}
+
+// The instruction dimensions here follow the ISA. MLS uses the opcode's
+// width and height, DS uses the encoded row and column counts. Alt1 means
+// no interleave (encoding zero).
+using Targets = std::initializer_list<const char *>;
+constexpr Targets kGfx938 = {"gfx938"};
+constexpr Targets kGfx946_948 = {"gfx946", "gfx948"};
+constexpr Targets kGfx92a_946_948 = {"gfx92a", "gfx946", "gfx948"};
+constexpr Targets kAll = {"gfx938", "gfx92a", "gfx946", "gfx948"};
+
+struct MatrixInstructionAlts {
+  Targets targets;
+  int bits;
+  int rows;
+  int cols;
+  std::initializer_list<int> non_transposed;
+  std::initializer_list<int> transposed;
+};
+
+// matrix_load_<width>x<height>_b<bits>. Only gfx938 has an MLS m_fmt
+// field. The 64x16 FP4 opcode expands to B8 LDS.
+// clang-format off
+constexpr MatrixInstructionAlts kMlsAlts[] = {
+    {kGfx938,         8,  64, 16, {1, 2, 4}, {1, 2, 4}},
+    {kGfx938,         8,  64, 32, {1, 2, 4}, {1, 2, 4}},
+    {kGfx938,         8, 128, 16, {1, 2, 4}, {1, 2, 4}},
+    {kGfx938,        16,  32, 16, {1, 2},    {1, 2}},
+    {kGfx938,        16,  32, 32, {1, 2},    {1, 2}},
+    {kGfx938,        16,  64, 16, {1, 2},    {1, 2}},
+    {kGfx92a_946_948, 8,  64, 16, {1}, {1}},
+    {kGfx92a_946_948, 8,  64, 32, {1}, {1}},
+    {kGfx92a_946_948, 8, 128, 16, {1}, {1}},
+    {kGfx92a_946_948,16,  32, 16, {1}, {1}},
+    {kGfx92a_946_948,16,  32, 32, {1}, {1}},
+    {kGfx92a_946_948,16,  64, 16, {1}, {1}},
+    {kGfx92a_946_948,32,  16, 16, {1}, {1}},
+    {kGfx92a_946_948, 4,  64, 16, {1}, {1}},
+    {kGfx946_948,     4, 128, 16, {1}, {1}},
+    {kGfx946_948,     4, 256, 16, {1}, {1}},
+};
+
+// DS_READ_MATRIX_[TRANS_]FORMAT. A logical fragment may need multiple
+// native reads. In particular, gfx938 has no transposed B8 Alt4 read.
+constexpr MatrixInstructionAlts kDsReadAlts[] = {
+    {kAll,            8,  64, 16, {4},    {1}},
+    {kGfx938,         8,  32, 32, {1, 2}, {2}},
+    {kGfx92a_946_948, 8,  32, 32, {1, 2}, {2, 4}},
+    {kAll,           16,  32, 16, {1, 2}, {1}},
+    {kAll,           16,  16, 32, {},     {2}},
+    {kGfx92a_946_948,32,  16, 16, {1},    {1}},
+    {kGfx946_948,     4,  32, 64, {1},    {}},
+    {kGfx946_948,     4,  64, 32, {},     {1}},
+    {kGfx946_948,     4, 128, 16, {},     {1}},
+    // DS_READ_MATRIX_[TRANS_]PADBYTE expands B4 LDS into a 32x32 B8 fragment.
+    {kGfx946_948,     4,  32, 32, {1, 2, 4}, {1, 2, 4}},
+};
+// clang-format on
+
+template <size_t N>
+bool SupportsMatrixAlt(const MatrixInstructionAlts (&table)[N], Target target,
+                       int bits, bool trans, int alt, int rows, int cols) {
+  if (!TargetIsHCU(target) || !TargetHasMcpu(target))
+    return false;
+  const auto arch = GetMcpu(target);
+  for (const auto &inst : table) {
+    if (inst.bits != bits ||
+        (rows && (inst.rows != rows || inst.cols != cols)) ||
+        std::find(inst.targets.begin(), inst.targets.end(), arch) ==
+            inst.targets.end())
+      continue;
+    const auto &alts = trans ? inst.transposed : inst.non_transposed;
+    if (std::find(alts.begin(), alts.end(), alt) != alts.end())
+      return true;
+  }
+  return false;
 }
 
 } // namespace
@@ -108,26 +172,30 @@ bool TargetHasMmacLitLts(Target target) {
   return caps && caps->mmac_lit_lts;
 }
 
+bool TargetSupportsHcuMlsAlt(Target target, int src_bits, int width, int height,
+                             bool trans, int alt) {
+  return width > 0 && height > 0 &&
+         SupportsMatrixAlt(kMlsAlts, target, src_bits, trans, alt, width,
+                           height);
+}
+
+bool TargetSupportsHcuDsReadAlt(Target target, int lds_bits, int rows, int cols,
+                                bool trans, int alt) {
+  return rows > 0 && cols > 0 &&
+         SupportsMatrixAlt(kDsReadAlts, target, lds_bits, trans, alt, rows,
+                           cols);
+}
+
 bool TargetSupportsHcuMlsDsReadInterleave(Target target, int element_bits,
                                           bool trans, int interleave) {
-  if ((element_bits != 8 && element_bits != 16) ||
-      (interleave != 2 && interleave != 4))
-    return false;
-  const auto *caps = LookupHcuMatrixCapabilities(target);
-  if (!caps)
-    return false;
-  const auto &formats = element_bits == 8 ? caps->b8 : caps->b16;
-  return ((trans ? formats.transposed : formats.non_transposed) &
-          (1U << interleave)) != 0;
+  // Preserve the public B8/B16 FORMAT query. PADBYTE has its own opcode.
+  return (element_bits == 8 || element_bits == 16) && interleave > 1 &&
+         SupportsMatrixAlt(kDsReadAlts, target, element_bits, trans, interleave,
+                           0, 0);
 }
 
 bool TargetSupportsHcuDsReadB8Alt4(Target target, bool trans) {
   return TargetSupportsHcuMlsDsReadInterleave(target, 8, trans, 4);
-}
-
-bool TargetSupportsHcuNonTransposedMlsB8Alt4(Target target) {
-  const auto *caps = LookupHcuMatrixCapabilities(target);
-  return caps && caps->b8_alt4_non_transposed_mls;
 }
 
 std::string GetHcuArchString(Target target) {

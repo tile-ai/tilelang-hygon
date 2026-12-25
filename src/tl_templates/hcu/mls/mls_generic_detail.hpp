@@ -26,22 +26,36 @@ template <typename MlsAtom, ::tl::index_t Alt, ::tl::index_t BlockSizeMN,
           ::tl::index_t BlockSizeK, bool Trans>
 struct make_lds_desc_generic;
 
-// ========== Trans: 16x64 (PackedShape = (kK0, kMN, kK1)), tile_K = kK0*kK1 =
-// 64 ==========
-template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+// Wide Alt1 and Alt2 atoms write two 1 KiB halves. Transposed B8 Alt4
+// interleaves consecutive MN issues within each 64-column strip.
+template <typename MlsAtom, ::tl::index_t Alt, ::tl::index_t BlockSizeMN,
           ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
-                             BlockSizeMN, BlockSizeK, true> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x64_trans_b16, Alt>;
-  static constexpr ::tl::index_t MlsTileMN = 16;
-  static constexpr ::tl::index_t MlsTileK =
-      MlsTraits::kK0 * MlsTraits::kK1; // 64
+struct gfx938_trans_lds_desc {
+  using MlsTraits = mls_traits<MlsAtom, Alt>;
+  static constexpr ::tl::index_t MlsTileMN = MlsTraits::kMN;
+  static constexpr ::tl::index_t MlsTileK = MlsTraits::kK0 * MlsTraits::kK1;
 
   static constexpr auto apply() {
     constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
     constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
 
-    if constexpr (Alt == 1) {
+    if constexpr (Alt == 4) {
+      using T = MlsTraits;
+      constexpr auto mn = ::tl::integer_divide_ceil(tile_issue_mn, T::kSlots);
+      // K issue, MN group, K strip, part, slot, row group, pair, K.
+      constexpr auto raw =
+          ::tl::make_naive_tensor_descriptor_packed(::tl::concat_tuple(
+              ::tl::make_tuple(tile_issue_k, mn), T::PackedShape));
+      return ::tl::transform_tensor_descriptor(
+          raw,
+          ::tl::make_tuple(::tl::make_merge_transform(::tl::make_tuple(
+                               mn, T::kSlots, T::kMN1, T::kMN0, T::kMN2)),
+                           ::tl::make_merge_transform(
+                               ::tl::make_tuple(tile_issue_k, T::kK0, T::kK1))),
+          ::tl::make_tuple(::tl::sequence<1, 4, 5, 3, 6>{},
+                           ::tl::sequence<0, 2, 7>{}),
+          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
+    } else if constexpr (Alt == 1) {
       if constexpr (tile_issue_k == 1) {
         // 4D: (tile_mn, kK0, kMN, kK1) - single K tile, MN only
         constexpr auto lds_desc_raw =
@@ -72,7 +86,7 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
       }
     } else {
       constexpr auto tile_issue_mn_outer =
-          ::tl::number<tile_issue_mn / MlsTraits::kSlots>{};
+          ::tl::integer_divide_ceil(tile_issue_mn, MlsTraits::kSlots);
       if constexpr (tile_issue_k == 1) {
         // 5D: (tile_mn_outer, kK0, kSlots, kMN, kK1) - single K tile,
         // PackedShape=(kK0,kSlots,kMN,kK1)
@@ -109,6 +123,13 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
     }
   }
 };
+
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
+                             BlockSizeMN, BlockSizeK, true>
+    : gfx938_trans_lds_desc<tl::mls::gfx938_mls_16x64_trans_b16, Alt,
+                            BlockSizeMN, BlockSizeK> {};
 
 // ========== Trans: 32x32 (PackedShape = (kMN, kK)), tile 32x32 ==========
 template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
@@ -286,33 +307,50 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_64x16_b16, Alt, BlockSizeMN,
   }
 };
 
-// ========== Non-trans b8: 64x16 (PackedShape = (kK, kMN)), tile 64x16
-// ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_64x16_b8, 1, BlockSizeMN,
+// ========== Non-trans b8: 64x16 ==========
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_64x16_b8, Alt, BlockSizeMN,
                              BlockSizeK, false> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_64x16_b8, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_64x16_b8, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 64;
   static constexpr ::tl::index_t MlsTileK = 16;
 
   static constexpr auto apply() {
-    constexpr auto tile_issue_mn =
-        ::tl::number<BlockSizeMN / MlsTileMN>{}; // MN outer
-    constexpr auto tile_issue_k =
-        ::tl::number<BlockSizeK / MlsTileK>{}; // K inner
-
-    // 4D: (tile_mn, tile_k, kK, kMN) - MN outer, K inner
-    constexpr auto lds_desc_raw = ::tl::make_naive_tensor_descriptor_packed(
-        ::tl::concat_tuple(::tl::make_tuple(tile_issue_mn, tile_issue_k),
-                           MlsTraits::PackedShape));
-    return ::tl::transform_tensor_descriptor(
-        lds_desc_raw,
-        ::tl::make_tuple(::tl::make_merge_transform(
-                             ::tl::make_tuple(tile_issue_mn, MlsTraits::kMN)),
-                         ::tl::make_merge_transform(
-                             ::tl::make_tuple(tile_issue_k, MlsTraits::kK))),
-        ::tl::make_tuple(::tl::sequence<0, 3>{}, ::tl::sequence<1, 2>{}),
-        ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
+    constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
+    constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
+    if constexpr (Alt == 1) {
+      // 4D: (tile_mn, tile_k, kK, kMN) - MN outer, K inner
+      constexpr auto lds_desc_raw = ::tl::make_naive_tensor_descriptor_packed(
+          ::tl::concat_tuple(::tl::make_tuple(tile_issue_mn, tile_issue_k),
+                             MlsTraits::PackedShape));
+      return ::tl::transform_tensor_descriptor(
+          lds_desc_raw,
+          ::tl::make_tuple(::tl::make_merge_transform(
+                               ::tl::make_tuple(tile_issue_mn, MlsTraits::kMN)),
+                           ::tl::make_merge_transform(
+                               ::tl::make_tuple(tile_issue_k, MlsTraits::kK))),
+          ::tl::make_tuple(::tl::sequence<0, 3>{}, ::tl::sequence<1, 2>{}),
+          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
+    } else {
+      // Alt2 and Alt4 interleave K issues in 512-byte slots.
+      constexpr auto k_groups =
+          ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots);
+      constexpr auto lds_desc_raw = ::tl::make_naive_tensor_descriptor_packed(
+          ::tl::concat_tuple(::tl::make_tuple(tile_issue_mn, k_groups),
+                             MlsTraits::PackedShape));
+      return ::tl::transform_tensor_descriptor(
+          lds_desc_raw,
+          ::tl::make_tuple(
+              ::tl::make_merge_transform(::tl::make_tuple(
+                  tile_issue_mn, MlsTraits::kMN0, MlsTraits::kMN1)),
+              ::tl::make_merge_transform(
+                  ::tl::make_tuple(k_groups, MlsTraits::kSlots, MlsTraits::kK0,
+                                   MlsTraits::kK1))),
+          ::tl::make_tuple(::tl::sequence<0, 2, 6>{},
+                           ::tl::sequence<1, 4, 3, 5>{}),
+          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
+    }
   }
 };
 
@@ -345,8 +383,7 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_64x32_b8, Alt, BlockSizeMN,
   }
 };
 
-// ========== Trans b8: 32x64 (PackedShape = (kMN, kK) or
-// (kMN0,kSlots,kMN1,kK)), tile 32x64 ==========
+// ========== Trans b8: 32x64, tile 32x64 ==========
 template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
 struct make_lds_desc_generic<tl::mls::gfx938_mls_32x64_trans_b8, 1, BlockSizeMN,
                              BlockSizeK, true> {
@@ -427,82 +464,76 @@ struct make_lds_desc_generic<tl::mls::gfx938_mls_32x64_trans_b8, 2, BlockSizeMN,
   }
 };
 
-// ========== Non-trans b8: 128x16 (PackedShape = (kMN0, kSlots, kK, kMN1)),
-// tile 128x16 ==========
 template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_128x16_b8, 1, BlockSizeMN,
+struct make_lds_desc_generic<tl::mls::gfx938_mls_32x64_trans_b8, 4, BlockSizeMN,
+                             BlockSizeK, true>
+    : gfx938_trans_lds_desc<tl::mls::gfx938_mls_32x64_trans_b8, 4, BlockSizeMN,
+                            BlockSizeK> {};
+
+template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b8, 4, BlockSizeMN,
+                             BlockSizeK, true>
+    : gfx938_trans_lds_desc<tl::mls::gfx938_mls_16x64_trans_b8, 4, BlockSizeMN,
+                            BlockSizeK> {};
+
+// ========== Non-trans b8: 128x16 ==========
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_128x16_b8, Alt, BlockSizeMN,
                              BlockSizeK, false> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_128x16_b8, 1>;
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_128x16_b8, Alt>;
   static constexpr ::tl::index_t MlsTileMN = MlsTraits::kMN0 * MlsTraits::kMN1;
   static constexpr ::tl::index_t MlsTileK = 16;
 
   static constexpr auto apply() {
     constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
-    constexpr auto tile_issue_k =
-        ::tl::number<BlockSizeK / MlsTileK / MlsTraits::kSlots>{};
-    // (tile_issue_mn, tile_issue_k, kMN0, kSlots, kK, kMN1)
-    constexpr auto lds_desc_raw = ::tl::make_naive_tensor_descriptor_packed(
-        ::tl::concat_tuple(::tl::make_tuple(tile_issue_mn, tile_issue_k),
-                           MlsTraits::PackedShape));
-    return ::tl::transform_tensor_descriptor(
-        lds_desc_raw,
-        ::tl::make_tuple(::tl::make_merge_transform(::tl::make_tuple(
-                             tile_issue_mn, MlsTraits::kMN0, MlsTraits::kMN1)),
-                         ::tl::make_merge_transform(::tl::make_tuple(
-                             tile_issue_k, MlsTraits::kSlots, MlsTraits::kK))),
-        ::tl::make_tuple(::tl::sequence<0, 2, 5>{}, ::tl::sequence<1, 3, 4>{}),
-        ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
-  }
-};
-
-// ========== Trans b8: 16x128 (PackedShape = (kK0, kMN, kK1)), tile 16x128
-// ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_16x128_trans_b8, 1,
-                             BlockSizeMN, BlockSizeK, true> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x128_trans_b8, 1>;
-  static constexpr ::tl::index_t MlsTileMN = 16;
-  static constexpr ::tl::index_t MlsTileK = MlsTraits::kK0 * MlsTraits::kK1;
-
-  static constexpr auto apply() {
-    constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
     constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
-
-    if constexpr (tile_issue_k == 1) {
-      // (tile_issue_mn, kK0, kMN, kK1)
-      constexpr auto lds_desc_raw =
-          ::tl::make_naive_tensor_descriptor_packed(::tl::concat_tuple(
-              ::tl::make_tuple(tile_issue_mn), MlsTraits::PackedShape));
+    constexpr auto k_groups =
+        ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots);
+    constexpr auto lds_desc_raw =
+        ::tl::make_naive_tensor_descriptor_packed(::tl::concat_tuple(
+            ::tl::make_tuple(tile_issue_mn, k_groups), MlsTraits::PackedShape));
+    if constexpr (Alt == 1) {
       return ::tl::transform_tensor_descriptor(
           lds_desc_raw,
-          ::tl::make_tuple(::tl::make_merge_transform(
-                               ::tl::make_tuple(tile_issue_mn, MlsTraits::kMN)),
-                           ::tl::make_merge_transform(::tl::make_tuple(
-                               MlsTraits::kK0, MlsTraits::kK1))),
-          ::tl::make_tuple(::tl::sequence<0, 2>{}, ::tl::sequence<1, 3>{}),
+          ::tl::make_tuple(
+              ::tl::make_merge_transform(::tl::make_tuple(
+                  tile_issue_mn, MlsTraits::kMN0, MlsTraits::kMN1)),
+              ::tl::make_merge_transform(::tl::make_tuple(
+                  k_groups, MlsTraits::kSlots, MlsTraits::kK))),
+          ::tl::make_tuple(::tl::sequence<0, 2, 5>{},
+                           ::tl::sequence<1, 3, 4>{}),
           ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
     } else {
-      // (tile_issue_k, tile_issue_mn, kK0, kMN, kK1)
-      constexpr auto lds_desc_raw = ::tl::make_naive_tensor_descriptor_packed(
-          ::tl::concat_tuple(::tl::make_tuple(tile_issue_k, tile_issue_mn),
-                             MlsTraits::PackedShape));
+      // Alt2 and Alt4 interleave K issues in 512-byte slots.
       return ::tl::transform_tensor_descriptor(
           lds_desc_raw,
-          ::tl::make_tuple(::tl::make_merge_transform(
-                               ::tl::make_tuple(tile_issue_mn, MlsTraits::kMN)),
-                           ::tl::make_merge_transform(::tl::make_tuple(
-                               tile_issue_k, MlsTraits::kK0, MlsTraits::kK1))),
-          ::tl::make_tuple(::tl::sequence<1, 3>{}, ::tl::sequence<0, 2, 4>{}),
+          ::tl::make_tuple(
+              ::tl::make_merge_transform(::tl::make_tuple(
+                  tile_issue_mn, MlsTraits::kMN0, MlsTraits::kMN1)),
+              ::tl::make_merge_transform(
+                  ::tl::make_tuple(k_groups, MlsTraits::kSlots, MlsTraits::kK0,
+                                   MlsTraits::kK1))),
+          ::tl::make_tuple(::tl::sequence<0, 2, 6>{},
+                           ::tl::sequence<1, 4, 3, 5>{}),
           ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
     }
   }
 };
 
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_16x128_trans_b8, Alt,
+                             BlockSizeMN, BlockSizeK, true>
+    : gfx938_trans_lds_desc<tl::mls::gfx938_mls_16x128_trans_b8, Alt,
+                            BlockSizeMN, BlockSizeK> {};
+
 // ========== Trans b8: 16x64 (PackedShape = (kMN, kK)), tile 16x64 ==========
-template <::tl::index_t BlockSizeMN, ::tl::index_t BlockSizeK>
-struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b8, 1, BlockSizeMN,
-                             BlockSizeK, true> {
-  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x64_trans_b8, 1>;
+template <::tl::index_t Alt, ::tl::index_t BlockSizeMN,
+          ::tl::index_t BlockSizeK>
+struct make_lds_desc_generic<tl::mls::gfx938_mls_16x64_trans_b8, Alt,
+                             BlockSizeMN, BlockSizeK, true> {
+  using MlsTraits = mls_traits<tl::mls::gfx938_mls_16x64_trans_b8, Alt>;
   static constexpr ::tl::index_t MlsTileMN = 16;
   static constexpr ::tl::index_t MlsTileK = 64;
 
@@ -559,24 +590,12 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_16x64_trans_b16, Alt,
     constexpr auto tile_issue_mn_outer =
         ::tl::integer_divide_ceil(tile_issue_mn, MlsTraits::kSlots);
 
-    if constexpr (tile_issue_mn < MlsTraits::kSlots && tile_issue_k > 1) {
-      //    0         1        2      3        4        5              6       7
-      // (k_issue, m_issue=1, kK0=2, mSlot, kSlot, tile_issue_mn, kMN=16,
-      // kK1=32) number of tile_issue_k that can be stored in the Slots
-      constexpr auto kMNSlots =
-          ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
-      // number of tile_issue_k stored in the current slot group
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_k < kMNSlots ? tile_issue_k : kMNSlots)>{};
-      // mSlot: if > 1, means kSlots still has empty slots in MN direction
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_k > kMNSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_mn * kSlot))>{};
-      // kIssue
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > kMNSlots ? tile_issue_k / kMNSlots : 1)>{};
-      // create physical layout
+    if constexpr (MlsTraits::kSlots % tile_issue_mn == 0) {
+      // A complete group always holds kSlots / tile_issue_mn K issues.
+      // A partial last group keeps the same stride between the two halves.
+      constexpr auto kSlot = ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
+      constexpr auto mSlot = ::tl::number<1>{};
+      constexpr auto kIssue = ::tl::integer_divide_ceil(tile_issue_k, kSlot);
       constexpr auto PackedShape = ::tl::make_tuple(
           kIssue, ::tl::number<1>{}, MlsTraits::kK0, mSlot, kSlot,
           tile_issue_mn, MlsTraits::kMN, MlsTraits::kK1);
@@ -843,48 +862,11 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_64x16_b16, Alt, BlockSizeMN,
   static constexpr auto apply() {
     constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
     constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
-    if constexpr (tile_issue_mn == 1) {
-      constexpr auto kSlot = ::tl::number<(tile_issue_k < MlsTraits::kSlots
-                                               ? tile_issue_k
-                                               : MlsTraits::kSlots)>{};
-      constexpr auto mSlot = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots ? 1 : MlsTraits::kSlots / kSlot)>{};
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots
-              ? ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots)
-              : 1)>{};
-      constexpr auto PackedShape =
-          ::tl::make_tuple(kIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
-                           kSlot, MlsTraits::kK, MlsTraits::kMN1);
-      constexpr auto lds_desc_raw =
-          ::tl::make_naive_tensor_descriptor_packed(PackedShape);
-      return ::tl::transform_tensor_descriptor(
-          lds_desc_raw,
-          ::tl::make_tuple(::tl::make_merge_transform(::tl::make_tuple(
-                               1, mSlot, MlsTraits::kMN0, MlsTraits::kMN1)),
-                           ::tl::make_merge_transform(
-                               ::tl::make_tuple(kIssue, kSlot, MlsTraits::kK))),
-          ::tl::make_tuple(::tl::sequence<1, 3, 2, 6>{},
-                           ::tl::sequence<0, 4, 5>{}),
-          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
-    } else if constexpr (tile_issue_k <= MlsTraits::kSlots) {
-      //    0         1        2      3        4        5               6      7
-      // (m_issue, k_issue=1, mMN0=2, mSlot, kSlot, tile_issue_k=1/2, kK=16,
-      // mMN1=32) number of tile_issue_k that can be stored in the Slots
-      constexpr auto kKSlots = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
-      // number of tile_issue_mn that can be stored in the Slots
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_mn < kKSlots ? tile_issue_mn : kKSlots)>{};
-      // kSlot: if > 1, means kSlots still has empty slots
-      // LDS actual size = LDS * kSlot
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_mn > kKSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_k * mSlot))>{};
-      // mIssue
-      constexpr auto mIssue = ::tl::number<(
-          tile_issue_mn > kKSlots ? tile_issue_mn / kKSlots : 1)>{};
-      // create physical layout
+    if constexpr (MlsTraits::kSlots % tile_issue_k == 0) {
+      // Pad the outer MN extent, keeping consecutive MN issues adjacent.
+      constexpr auto mSlot = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
+      constexpr auto kSlot = ::tl::number<1>{};
+      constexpr auto mIssue = ::tl::integer_divide_ceil(tile_issue_mn, mSlot);
       constexpr auto PackedShape =
           ::tl::make_tuple(mIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
                            kSlot, tile_issue_k, MlsTraits::kK, MlsTraits::kMN1);
@@ -905,8 +887,7 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_64x16_b16, Alt, BlockSizeMN,
     } else {
       constexpr auto kIssue =
           ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots);
-      // Keep the K issues in a complete slot group, matching the k<=kSlots
-      // branch, and advance MN/K groups outside the four hardware slots.
+      // Every MN issue starts on a new group when K cannot divide the slots.
       constexpr auto PackedShape =
           ::tl::make_tuple(tile_issue_mn, kIssue, MlsTraits::kMN0,
                            MlsTraits::kSlots, MlsTraits::kK, MlsTraits::kMN1);
@@ -1089,40 +1070,11 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_128x16_b8, Alt, BlockSizeMN,
   static constexpr auto apply() {
     constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
     constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
-    if constexpr (tile_issue_mn == 1) {
-      constexpr auto kSlot = ::tl::number<(tile_issue_k < MlsTraits::kSlots
-                                               ? tile_issue_k
-                                               : MlsTraits::kSlots)>{};
-      constexpr auto mSlot = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots ? 1 : MlsTraits::kSlots / kSlot)>{};
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots
-              ? ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots)
-              : 1)>{};
-      constexpr auto PackedShape =
-          ::tl::make_tuple(kIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
-                           kSlot, MlsTraits::kK, MlsTraits::kMN1);
-      constexpr auto lds_desc_raw =
-          ::tl::make_naive_tensor_descriptor_packed(PackedShape);
-      return ::tl::transform_tensor_descriptor(
-          lds_desc_raw,
-          ::tl::make_tuple(::tl::make_merge_transform(::tl::make_tuple(
-                               1, mSlot, MlsTraits::kMN0, MlsTraits::kMN1)),
-                           ::tl::make_merge_transform(
-                               ::tl::make_tuple(kIssue, kSlot, MlsTraits::kK))),
-          ::tl::make_tuple(::tl::sequence<1, 3, 2, 6>{},
-                           ::tl::sequence<0, 4, 5>{}),
-          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
-    } else if constexpr (tile_issue_k <= MlsTraits::kSlots) {
-      constexpr auto kKSlots = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_mn < kKSlots ? tile_issue_mn : kKSlots)>{};
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_mn > kKSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_k * mSlot))>{};
-      constexpr auto mIssue = ::tl::number<(
-          tile_issue_mn > kKSlots ? tile_issue_mn / kKSlots : 1)>{};
+    if constexpr (MlsTraits::kSlots % tile_issue_k == 0) {
+      // Pad the outer MN extent, keeping consecutive MN issues adjacent.
+      constexpr auto mSlot = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
+      constexpr auto kSlot = ::tl::number<1>{};
+      constexpr auto mIssue = ::tl::integer_divide_ceil(tile_issue_mn, mSlot);
       constexpr auto PackedShape =
           ::tl::make_tuple(mIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
                            kSlot, tile_issue_k, MlsTraits::kK, MlsTraits::kMN1);
@@ -1141,8 +1093,7 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_128x16_b8, Alt, BlockSizeMN,
     } else {
       constexpr auto kIssue =
           ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots);
-      // Keep the K issues in a complete slot group, matching the k<=kSlots
-      // branch, and advance MN/K groups outside the four hardware slots.
+      // Every MN issue starts on a new group when K cannot divide the slots.
       constexpr auto PackedShape =
           ::tl::make_tuple(tile_issue_mn, kIssue, MlsTraits::kMN0,
                            MlsTraits::kSlots, MlsTraits::kK, MlsTraits::kMN1);
@@ -1176,18 +1127,12 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_16x128_trans_b8, Alt,
     constexpr auto tile_issue_mn_outer =
         ::tl::integer_divide_ceil(tile_issue_mn, MlsTraits::kSlots);
 
-    if constexpr (tile_issue_mn < MlsTraits::kSlots &&
-                  tile_issue_k < MlsTraits::kSlots) {
-      constexpr auto kMNSlots =
-          ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_k < kMNSlots ? tile_issue_k : kMNSlots)>{};
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_k > kMNSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_mn * kSlot))>{};
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > kMNSlots ? tile_issue_k / kMNSlots : 1)>{};
+    if constexpr (MlsTraits::kSlots % tile_issue_mn == 0) {
+      // A complete group always holds kSlots / tile_issue_mn K issues.
+      // A partial last group keeps the same stride between the two halves.
+      constexpr auto kSlot = ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
+      constexpr auto mSlot = ::tl::number<1>{};
+      constexpr auto kIssue = ::tl::integer_divide_ceil(tile_issue_k, kSlot);
       constexpr auto PackedShape = ::tl::make_tuple(
           kIssue, ::tl::number<1>{}, MlsTraits::kK0, mSlot, kSlot,
           tile_issue_mn, MlsTraits::kMN, MlsTraits::kK1);
@@ -1324,43 +1269,11 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_256x16_b4, Alt, BlockSizeMN,
   static constexpr auto apply() {
     constexpr auto tile_issue_mn = ::tl::number<BlockSizeMN / MlsTileMN>{};
     constexpr auto tile_issue_k = ::tl::number<BlockSizeK / MlsTileK>{};
-    if constexpr (tile_issue_mn == 1) {
-      // Compact the single MN issue across K slots before falling back to the
-      // regular slotted 256x16_b4 layout.
-      constexpr auto kSlot = ::tl::number<(tile_issue_k < MlsTraits::kSlots
-                                               ? tile_issue_k
-                                               : MlsTraits::kSlots)>{};
-      constexpr auto mSlot = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots ? 1 : MlsTraits::kSlots / kSlot)>{};
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > MlsTraits::kSlots
-              ? ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots)
-              : 1)>{};
-      constexpr auto PackedShape =
-          ::tl::make_tuple(kIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
-                           kSlot, MlsTraits::kK, MlsTraits::kMN1);
-      constexpr auto lds_desc_raw =
-          ::tl::make_naive_tensor_descriptor_packed(PackedShape);
-      return ::tl::transform_tensor_descriptor(
-          lds_desc_raw,
-          ::tl::make_tuple(::tl::make_merge_transform(::tl::make_tuple(
-                               1, mSlot, MlsTraits::kMN0, MlsTraits::kMN1)),
-                           ::tl::make_merge_transform(
-                               ::tl::make_tuple(kIssue, kSlot, MlsTraits::kK))),
-          ::tl::make_tuple(::tl::sequence<1, 3, 2, 6>{},
-                           ::tl::sequence<0, 4, 5>{}),
-          ::tl::make_tuple(::tl::sequence<0>{}, ::tl::sequence<1>{}));
-    } else if constexpr (tile_issue_k <= MlsTraits::kSlots) {
-      constexpr auto kKSlots = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_mn < kKSlots ? tile_issue_mn : kKSlots)>{};
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_mn > kKSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_k * mSlot))>{};
-      constexpr auto mIssue = ::tl::number<(
-          tile_issue_mn > kKSlots ? tile_issue_mn / kKSlots : 1)>{};
-      // (mIssue, 1, kMN0, mSlot, kSlot, tile_issue_k, kK, kMN1)
+    if constexpr (MlsTraits::kSlots % tile_issue_k == 0) {
+      // Pad the outer MN extent, keeping consecutive MN issues adjacent.
+      constexpr auto mSlot = ::tl::number<MlsTraits::kSlots / tile_issue_k>{};
+      constexpr auto kSlot = ::tl::number<1>{};
+      constexpr auto mIssue = ::tl::integer_divide_ceil(tile_issue_mn, mSlot);
       constexpr auto PackedShape =
           ::tl::make_tuple(mIssue, ::tl::number<1>{}, MlsTraits::kMN0, mSlot,
                            kSlot, tile_issue_k, MlsTraits::kK, MlsTraits::kMN1);
@@ -1379,8 +1292,7 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_256x16_b4, Alt, BlockSizeMN,
     } else {
       constexpr auto kIssue =
           ::tl::integer_divide_ceil(tile_issue_k, MlsTraits::kSlots);
-      // Keep the K issues in a complete slot group, matching the k<=kSlots
-      // branch, and advance MN/K groups outside the four hardware slots.
+      // Every MN issue starts on a new group when K cannot divide the slots.
       constexpr auto PackedShape =
           ::tl::make_tuple(tile_issue_mn, kIssue, MlsTraits::kMN0,
                            MlsTraits::kSlots, MlsTraits::kK, MlsTraits::kMN1);
@@ -1414,18 +1326,12 @@ struct make_lds_desc_generic<tl::mls::gfx946_mls_16x256_trans_b4, Alt,
     constexpr auto tile_issue_mn_outer =
         ::tl::integer_divide_ceil(tile_issue_mn, MlsTraits::kSlots);
 
-    if constexpr (tile_issue_mn < MlsTraits::kSlots &&
-                  tile_issue_k < MlsTraits::kSlots) {
-      constexpr auto kMNSlots =
-          ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
-      constexpr auto kSlot =
-          ::tl::number<(tile_issue_k < kMNSlots ? tile_issue_k : kMNSlots)>{};
-      constexpr auto mSlot =
-          ::tl::number<(tile_issue_k > kMNSlots
-                            ? 1
-                            : MlsTraits::kSlots / (tile_issue_mn * kSlot))>{};
-      constexpr auto kIssue = ::tl::number<(
-          tile_issue_k > kMNSlots ? tile_issue_k / kMNSlots : 1)>{};
+    if constexpr (MlsTraits::kSlots % tile_issue_mn == 0) {
+      // A complete group always holds kSlots / tile_issue_mn K issues.
+      // A partial last group keeps the same stride between the two halves.
+      constexpr auto kSlot = ::tl::number<MlsTraits::kSlots / tile_issue_mn>{};
+      constexpr auto mSlot = ::tl::number<1>{};
+      constexpr auto kIssue = ::tl::integer_divide_ceil(tile_issue_k, kSlot);
       constexpr auto PackedShape = ::tl::make_tuple(
           kIssue, ::tl::number<1>{}, MlsTraits::kK0, mSlot, kSlot,
           tile_issue_mn, MlsTraits::kMN, MlsTraits::kK1);

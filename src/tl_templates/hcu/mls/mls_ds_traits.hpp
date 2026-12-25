@@ -77,6 +77,7 @@ struct mls_ds_traits<tl::mls::gfx938_mls_16x64_trans_b16, 16, 16, 16, 2> {
   using Type = DsreadmFormatDispatcher<2, 16, 32, 2, true>;
 };
 
+// Non-transposed B8 Alt4 stores the two K halves 16 LDS rows apart.
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x16_b8, 8, 8, 8, 1> {
   using Type = DsreadmFormatDispatcher<1, 32, 32, 1, false>;
 };
@@ -86,7 +87,8 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x16_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
+  using Type =
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4<16>>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 1> {
@@ -98,7 +100,8 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_128x16_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
+  using Type =
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4<16>>;
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 1> {
@@ -110,7 +113,8 @@ template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 2> {
 };
 
 template <> struct mls_ds_traits<tl::mls::gfx938_mls_64x32_b8, 8, 8, 8, 4> {
-  using Type = DsreadmFormatDispatcher<1, 64, 32, 4, false>;
+  using Type =
+      DsreadmFormatAttribute<DsreadmFormatAttributeImpl_M64x32_B8_ALT4<16>>;
 };
 
 template <>
@@ -129,6 +133,11 @@ struct mls_ds_traits<tl::mls::gfx938_mls_16x128_trans_b8, 8, 8, 8, 2> {
 };
 
 template <>
+struct mls_ds_traits<tl::mls::gfx938_mls_16x64_trans_b8, 8, 8, 8, 2> {
+  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
+};
+
+template <>
 struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 1> {
   using Type = DsreadmFormatDispatcher<1, 16, 64, 1, true>;
 };
@@ -137,6 +146,41 @@ template <>
 struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 2> {
   using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
 };
+
+template <typename Atom> struct gfx938_trans_b8_alt4_read {
+  // Each part already holds adjacent row pairs in the native Alt2 order.
+  // Reading both parts gives the four consecutive rows of an Alt4 fragment.
+  struct Read : DsreadmFormatAttributeImpl_MT64x32_B8_ALT4 {
+    using Layout = mls_traits<Atom, 4>;
+    using Native = DsreadmFormatAttributeImpl_MT32x32_B8_ALT2;
+    static constexpr auto PartStride =
+        Layout::kSlots * Layout::kMN1 * Layout::kMN2 * Layout::kK1;
+
+    template <typename T, ::tl::index_t offset>
+    TL_DEVICE void operator()(TL_LDS_ADDR T *smem,
+                              ::tl::ext_vector_t<T, kVectorLength> &ret,
+                              ::tl::number<offset>) const {
+      ::tl::thread_buffer<::tl::ext_vector_t<T, Native::kVectorLength>, 2>
+          parts;
+      Native{}(smem, parts[0], ::tl::number<offset>{});
+      Native{}(smem, parts[1], ::tl::number<offset + PartStride>{});
+      ret = ::tl::bit_cast<::tl::ext_vector_t<T, kVectorLength>>(parts);
+    }
+  };
+  using Type = DsreadmFormatAttribute<Read>;
+};
+
+template <>
+struct mls_ds_traits<tl::mls::gfx938_mls_16x64_trans_b8, 8, 8, 8, 4>
+    : gfx938_trans_b8_alt4_read<tl::mls::gfx938_mls_16x64_trans_b8> {};
+
+template <>
+struct mls_ds_traits<tl::mls::gfx938_mls_16x128_trans_b8, 8, 8, 8, 4>
+    : gfx938_trans_b8_alt4_read<tl::mls::gfx938_mls_16x128_trans_b8> {};
+
+template <>
+struct mls_ds_traits<tl::mls::gfx938_mls_32x64_trans_b8, 8, 8, 8, 4>
+    : gfx938_trans_b8_alt4_read<tl::mls::gfx938_mls_32x64_trans_b8> {};
 
 #endif
 
@@ -238,6 +282,11 @@ struct mls_ds_traits<tl::mls::gfx946_mls_16x128_trans_b8, 8, 8, 8, 1> {
 
 template <>
 struct mls_ds_traits<tl::mls::gfx946_mls_16x128_trans_b8, 8, 8, 8, 2> {
+  using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
+};
+
+template <>
+struct mls_ds_traits<tl::mls::gfx946_mls_16x64_trans_b8, 8, 8, 8, 2> {
   using Type = DsreadmFormatDispatcher<1, 32, 32, 2, true>;
 };
 

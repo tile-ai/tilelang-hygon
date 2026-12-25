@@ -6,8 +6,12 @@
 #ifndef TVM_TL_OP_MLS_H_
 #define TVM_TL_OP_MLS_H_
 
+#include "hcu/utils/load_warp_partition.h"
 #include "hcu/utils/mls_gemm_dep.h"
 #include "op/operator.h"
+#include <functional>
+#include <initializer_list>
+#include <utility>
 
 namespace tvm {
 namespace tl {
@@ -23,17 +27,55 @@ bool IsMatrixLoadPreferredCopy(const CopyNode &copy);
 /// Adapt a Copy to MatrixLoad while preserving its regions and annotations.
 MatrixLoad MakeMatrixLoadFromCopy(const CopyNode &copy);
 
+struct MlsLdsLayout {
+  int slots_per_part{0};
+  int parts{1};
+  bool pack_outer{false};
+};
+
+struct MlsFormat {
+  int read_alt;   // Logical fragment requested by ds_read_format.
+  int writer_alt; // Packing selected on the MLS producer.
+  struct {
+    int rows, cols, alt; // One native DS instruction, before composition.
+  } ds;
+  std::pair<int, int> read_tile;
+  MlsLdsLayout layout{};
+};
+
+struct MlsTileConfig {
+  std::initializer_list<const char *> targets;
+  int src_bits;
+  int lds_bits;
+  bool trans;
+  int tile_mn;
+  int tile_k;
+  hcu::LoadWarpRepeatPolicy repeat_policy;
+  bool align_consumer_mn;
+  std::initializer_list<MlsFormat> formats;
+
+  const MlsFormat *FindReadFormat(Target target, int read_alt) const;
+  const MlsFormat &GetReadFormat(Target target, int read_alt) const;
+  bool SupportsWriterAlt(Target target, int writer_alt) const;
+  const MlsLdsLayout &GetWriterLayout(int writer_alt) const;
+};
+
+const MlsTileConfig &GetMlsTileConfig(Target target, int tile_mn, int tile_k,
+                                      bool trans, int src_bits, int lds_bits);
+
 /// Derive MLS warp division (warp_mn, warp_k) from block shape and num_warps.
 /// num_warps = block_size / TargetHcuGetWarpSize(target); warp_mn * warp_k =
 /// num_warps. Pack along the storage-major axis first (K if trans, MN
 /// otherwise); leftover warps go to the non-major axis, and surplus warps
-/// repeat on the non-major axis.
-void ComputeMlsWarpPartition(bool trans, int block_mn, int block_k,
-                             int block_size, Target target, int elem_bits,
-                             int &warp_mn, int &warp_k, int &mls_tile_mn,
-                             int &mls_tile_k, int requested_lds_bits = 0,
-                             int requested_tile_mn = 0,
-                             int requested_tile_k = 0);
+/// repeat on the non-major axis. An optional predicate restricts candidates
+/// to tiles compatible with all readers of the destination.
+const MlsFormat &ComputeMlsWarpPartition(
+    bool trans, int block_mn, int block_k, int block_size, Target target,
+    int elem_bits, int &warp_mn, int &warp_k, int &mls_tile_mn, int &mls_tile_k,
+    int requested_lds_bits = 0, int requested_tile_mn = 0,
+    int requested_tile_k = 0, int read_alt = 1,
+    const std::function<bool(const MlsTileConfig &, const MlsFormat &)>
+        &accept_tile = {});
 
 /// Logical warp index base for scoped MLS: thread_bounds.min / warp_size.
 int MlsScopedWarpIdOffset(const Range &thread_bounds, Target target);
@@ -44,11 +86,13 @@ std::pair<int64_t, int64_t> MlsBlockDims(const Buffer &buf, bool mls_trans);
 Optional<Integer> TryGetMlsDstActualSizeBytes(const Buffer &dst,
                                               int mls_tile_mn, int mls_tile_k,
                                               bool trans, Target target,
-                                              int lds_physical_bits = -1);
+                                              int lds_physical_bits = -1,
+                                              int writer_alt = 1);
 
 Optional<PrimExpr> TryGetMlsPackedLeadingElemOffset(
     const Buffer &buffer, const Array<Range> &ranges, int mls_tile_mn,
-    int mls_tile_k, bool trans, Target target, int lds_physical_bits = -1);
+    int mls_tile_k, bool trans, Target target, int lds_physical_bits = -1,
+    int writer_alt = 1);
 
 class MatrixLoadNode : public TileOperatorNode {
 public:

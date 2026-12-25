@@ -691,6 +691,50 @@ private:
     return IsMatrixLoadPreferredCopy(*copy.get());
   }
 
+  mutable std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual>
+      lds_read_alts_;
+
+  void CheckLdsReadAlt(const Buffer &buffer, int alt) const {
+    const auto [it, inserted] = lds_read_alts_.emplace(buffer->data, alt);
+    ICHECK(inserted || it->second == alt)
+        << "LDS buffer " << buffer->name << " cannot mix Alt" << it->second
+        << " and Alt" << alt << " readers";
+  }
+
+  MlsLdsDescriptor SelectMlsWriterLayout(const Buffer &buffer, bool trans,
+                                         int threads, int src_bits,
+                                         int requested_mn,
+                                         int requested_k) const {
+    std::vector<DsReadFormat> reads;
+    for (const auto &reader : collector_->GetReaderCalls(buffer)) {
+      if (reader.call->op.same_as(DsReadFormat::Get())) {
+        auto ds =
+            Downcast<DsReadFormat>(ParseOperator(GetRef<Call>(reader.call)));
+        CheckLdsReadAlt(buffer, ds->alt_);
+        reads.push_back(ds);
+      } else if (IsGemmTileOpCall(reader.call) ||
+                 reader.call->op.same_as(Copy::Get())) {
+        CheckLdsReadAlt(buffer, 1);
+      }
+    }
+
+    const int bits = buffer->dtype.bits();
+    const int read_alt = reads.empty() ? 1 : reads.front()->alt_;
+    const auto compatible = [&](const MlsTileConfig &tile,
+                                const MlsFormat &format) {
+      return std::all_of(reads.begin(), reads.end(), [&](const auto &ds) {
+        return ds->IsMlsSliceCompatible(tile, format);
+      });
+    };
+    const auto [mn, k] = MlsBlockDims(buffer, trans);
+    int wm, wk, tile_mn, tile_k;
+    const auto &format = ComputeMlsWarpPartition(
+        trans, mn, k, threads, target_, src_bits, wm, wk, tile_mn, tile_k, bits,
+        requested_mn, requested_k, read_alt, compatible);
+    return MakeMlsLdsDescriptor(tile_mn, tile_k, trans, format.writer_alt,
+                                bits);
+  }
+
   Optional<MlsLdsDescriptor>
   LookupProducerLdsDescriptor(const Buffer &buffer) const {
     auto cached = producer_lds_descriptors_.find(buffer);
@@ -705,7 +749,6 @@ private:
       auto threads = producer_threads_.find(site);
       ICHECK(threads != producer_threads_.end() && threads->second > 0)
           << "LDS descriptor producer requires a static thread domain";
-      int wm, wk, tile_mn, tile_k;
       Optional<MlsLdsDescriptor> current;
       const bool is_tls = writer.call->op.same_as(TlsImg2ColLoad::Get());
       if (is_tls) {
@@ -723,6 +766,7 @@ private:
           ICHECK(requested_mn > 0 && requested_k > 0);
         }
         const auto [mn, k] = MlsBlockDims(tls->dst, true);
+        int wm, wk, tile_mn, tile_k;
         ComputeTlsWarpPartition(mn, k, threads->second, target_,
                                 tls->src->dtype, wm, wk, tile_mn, tile_k,
                                 requested_mn, requested_k);
@@ -738,18 +782,18 @@ private:
         if (mls->lds_descriptor_.defined()) {
           const auto &desc = mls->lds_descriptor_.value();
           ICHECK_EQ(desc->trans, trans);
-          ICHECK_EQ(desc->alt, 1);
           ICHECK_EQ(desc->physical_bits, buffer->dtype.bits());
           requested_mn = desc->tile_mn;
           requested_k = desc->tile_k;
         }
-        const auto [mn, k] = MlsBlockDims(buffer, trans);
-        ComputeMlsWarpPartition(trans, mn, k, threads->second, target_,
-                                mls->src->dtype.bits(), wm, wk, tile_mn, tile_k,
-                                buffer->dtype.bits(), requested_mn,
-                                requested_k);
-        current = MakeMlsLdsDescriptor(tile_mn, tile_k, trans, 1,
-                                       buffer->dtype.bits());
+        current = SelectMlsWriterLayout(buffer, trans, threads->second,
+                                        mls->src->dtype.bits(), requested_mn,
+                                        requested_k);
+        if (mls->lds_descriptor_.defined()) {
+          ICHECK(SameMlsLdsDescriptor(mls->lds_descriptor_.value(),
+                                      current.value()))
+              << "matrix_load LDS descriptor conflicts with its readers";
+        }
       }
       ICHECK(!selected.defined() ||
              SameMlsLdsDescriptor(selected.value(), current.value()))
@@ -2425,6 +2469,7 @@ private:
     if (tir_op == DsReadFormat::Get()) {
       auto ds =
           Downcast<DsReadFormat>(ParseOperator(tvm::ffi::GetRef<Call>(call)));
+      CheckLdsReadAlt(ds->src, ds->alt_);
       const bool from_tls = collector_->ProducerIsTlsImg2ColLoad(ds->src);
       auto annotations = call->annotations;
       if (from_tls) {

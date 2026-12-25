@@ -79,20 +79,22 @@ template <> struct mls_traits<tl::mls::gfx938_mls_64x16_b8, 1> {
   static constexpr auto PackedShape = ::tl::make_tuple(kK, kMN);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_64x16_b8, 2> {
-  static constexpr auto kMN = ::tl::number<64>{};
+// Alt2 and Alt4 both split each 64-column strip across two 512B K slots.
+template <typename Atom> struct gfx938_b8_interleaved {
+  static constexpr auto kMN1 = ::tl::number<64>{};
+  static constexpr auto kMN0 =
+      ::tl::number<Atom::TileShape.at(::tl::number<0>{}) / kMN1>{};
   static constexpr auto kK0 = ::tl::number<2>{};
   static constexpr auto kK1 = ::tl::number<8>{};
   static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape = ::tl::make_tuple(kK0, kSlots, kK1, kMN);
+  static constexpr auto PackedShape =
+      ::tl::make_tuple(kMN0, kK0, kSlots, kK1, kMN1);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_64x16_b8, 4> {
-  static constexpr auto kMN = ::tl::number<64>{};
-  static constexpr auto kK0 = ::tl::number<2>{};
-  static constexpr auto kK1 = ::tl::number<8>{};
-  static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape = ::tl::make_tuple(kK0, kSlots, kK1, kMN);
+template <::tl::index_t Alt>
+struct mls_traits<tl::mls::gfx938_mls_64x16_b8, Alt>
+    : gfx938_b8_interleaved<tl::mls::gfx938_mls_64x16_b8> {
+  static_assert(Alt == 2 || Alt == 4, "Unsupported interleave config");
 };
 
 template <::tl::index_t Alt>
@@ -103,13 +105,24 @@ struct mls_traits<tl::mls::gfx938_mls_16x64_trans_b8, Alt> {
   static constexpr auto PackedShape = ::tl::make_tuple(kMN, kK);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_16x64_trans_b8, 4> {
+// A 64-column strip holds two parts of 32 rows each. Rows 0/1 and
+// 2/3 of every group of four go to different parts.
+template <typename Atom> struct gfx938_b8_trans_alt4 {
+  static constexpr auto kMN = Atom::TileShape.at(::tl::number<0>{});
+  static constexpr auto kK1 = ::tl::number<64>{};
+  static constexpr auto kK0 =
+      ::tl::number<Atom::TileShape.at(::tl::number<1>{}) / kK1>{};
   static constexpr auto kMN0 = ::tl::number<2>{};
-  static constexpr auto kMN1 = ::tl::number<8>{};
-  static constexpr auto kK = ::tl::number<64>{};
-  static constexpr auto kSlots = ::tl::number<4>{};
-  static constexpr auto PackedShape = ::tl::make_tuple(kMN0, kSlots, kMN1, kK);
+  static constexpr auto kMN2 = ::tl::number<2>{};
+  static constexpr auto kMN1 = ::tl::number<kMN / (kMN0 * kMN2)>{};
+  static constexpr auto kSlots = ::tl::number<64 / kMN>{};
+  static constexpr auto PackedShape =
+      ::tl::make_tuple(kK0, kMN0, kSlots, kMN1, kMN2, kK1);
 };
+
+template <>
+struct mls_traits<tl::mls::gfx938_mls_16x64_trans_b8, 4>
+    : gfx938_b8_trans_alt4<tl::mls::gfx938_mls_16x64_trans_b8> {};
 
 template <::tl::index_t Alt>
 struct mls_traits<tl::mls::gfx938_mls_64x32_b8, Alt> {
@@ -128,13 +141,9 @@ struct mls_traits<tl::mls::gfx938_mls_32x64_trans_b8, Alt> {
   static constexpr auto PackedShape = ::tl::make_tuple(kMN, kK);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_32x64_trans_b8, 4> {
-  static constexpr auto kMN0 = ::tl::number<4>{};
-  static constexpr auto kMN1 = ::tl::number<8>{};
-  static constexpr auto kK = ::tl::number<64>{};
-  static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape = ::tl::make_tuple(kMN0, kSlots, kMN1, kK);
-};
+template <>
+struct mls_traits<tl::mls::gfx938_mls_32x64_trans_b8, 4>
+    : gfx938_b8_trans_alt4<tl::mls::gfx938_mls_32x64_trans_b8> {};
 
 template <> struct mls_traits<tl::mls::gfx938_mls_128x16_b8, 1> {
   static constexpr auto kMN0 = ::tl::number<2>{};
@@ -144,24 +153,10 @@ template <> struct mls_traits<tl::mls::gfx938_mls_128x16_b8, 1> {
   static constexpr auto PackedShape = ::tl::make_tuple(kMN0, kSlots, kK, kMN1);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_128x16_b8, 2> {
-  static constexpr auto kMN0 = ::tl::number<2>{};
-  static constexpr auto kMN1 = ::tl::number<64>{};
-  static constexpr auto kK0 = ::tl::number<2>{};
-  static constexpr auto kK1 = ::tl::number<8>{};
-  static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape =
-      ::tl::make_tuple(kMN0, kK0, kSlots, kK1, kMN1);
-};
-
-template <> struct mls_traits<tl::mls::gfx938_mls_128x16_b8, 4> {
-  static constexpr auto kMN0 = ::tl::number<2>{};
-  static constexpr auto kMN1 = ::tl::number<64>{};
-  static constexpr auto kK0 = ::tl::number<2>{};
-  static constexpr auto kK1 = ::tl::number<8>{};
-  static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape =
-      ::tl::make_tuple(kMN0, kK0, kSlots, kK1, kMN1);
+template <::tl::index_t Alt>
+struct mls_traits<tl::mls::gfx938_mls_128x16_b8, Alt>
+    : gfx938_b8_interleaved<tl::mls::gfx938_mls_128x16_b8> {
+  static_assert(Alt == 2 || Alt == 4, "Unsupported interleave config");
 };
 
 template <> struct mls_traits<tl::mls::gfx938_mls_16x128_trans_b8, 1> {
@@ -179,13 +174,9 @@ template <> struct mls_traits<tl::mls::gfx938_mls_16x128_trans_b8, 2> {
   static constexpr auto PackedShape = ::tl::make_tuple(kK0, kSlots, kMN, kK1);
 };
 
-template <> struct mls_traits<tl::mls::gfx938_mls_16x128_trans_b8, 4> {
-  static constexpr auto kMN = ::tl::number<16>{};
-  static constexpr auto kK0 = ::tl::number<2>{};
-  static constexpr auto kK1 = ::tl::number<64>{};
-  static constexpr auto kSlots = ::tl::number<2>{};
-  static constexpr auto PackedShape = ::tl::make_tuple(kK0, kSlots, kMN, kK1);
-};
+template <>
+struct mls_traits<tl::mls::gfx938_mls_16x128_trans_b8, 4>
+    : gfx938_b8_trans_alt4<tl::mls::gfx938_mls_16x128_trans_b8> {};
 
 #if !defined(__HIP_DEVICE_COMPILE__) ||                                        \
     (defined(__gfx946__) || defined(__gfx948__) || defined(__gfx92a__))
