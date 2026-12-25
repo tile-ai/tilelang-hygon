@@ -38,6 +38,30 @@ std::string GetMcpu(Target target) {
   return Downcast<ffi::String>(target->attrs.at("mcpu"));
 }
 
+struct HcuMatrixCapabilities {
+  const char *mcpu;
+  // The LLVM MMAC instruction family exposes both LIT and LTS controls.
+  bool mmac_lit_lts;
+};
+
+const HcuMatrixCapabilities *LookupHcuMatrixCapabilities(Target target) {
+  // MMAC controls are independent of the per-instruction MLS and DS formats.
+  static constexpr HcuMatrixCapabilities caps[] = {
+      {"gfx938", true},
+      {"gfx92a", false},
+      {"gfx946", true},
+      {"gfx948", true},
+  };
+  if (!TargetIsHCU(target) || !TargetHasMcpu(target))
+    return nullptr;
+  const std::string mcpu = GetMcpu(target);
+  for (const auto &entry : caps) {
+    if (mcpu == entry.mcpu)
+      return &entry;
+  }
+  return nullptr;
+}
+
 // The instruction dimensions here follow the ISA. MLS uses the opcode's
 // width and height, DS uses the encoded row and column counts. Alt1 means
 // no interleave (encoding zero).
@@ -144,10 +168,8 @@ bool TargetSupportsHcuABarrier(Target target) {
 }
 
 bool TargetHasMmacLitLts(Target target) {
-  if (!TargetIsHCU(target) || !TargetHasMcpu(target))
-    return false;
-  const auto arch = GetMcpu(target);
-  return arch == "gfx938" || arch == "gfx946" || arch == "gfx948";
+  const auto *caps = LookupHcuMatrixCapabilities(target);
+  return caps && caps->mmac_lit_lts;
 }
 
 bool TargetSupportsHcuMlsAlt(Target target, int src_bits, int width, int height,
