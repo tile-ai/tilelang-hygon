@@ -977,7 +977,7 @@ def test_gemm_mls_f16_explicit_stage0(grouped):
         pytest.param(128, 128, 32, True, False, 64, 64, 32, 64, id="an_bt_64x32_multi_block"),
         pytest.param(128, 128, 32, True, False, 128, 128, 32, 64, id="an_bt_128x16_single"),
         pytest.param(256, 256, 32, True, False, 128, 128, 32, 64, id="an_bt_128x16_multi_block"),
-        pytest.param(256, 256, 32, True, False, 256, 256, 32, 128, id="an_bt_128x16_multi_tile"),
+        pytest.param(128, 128, 64, True, False, 128, 128, 64, 128, id="an_bt_128x16_multi_tile"),
         pytest.param(16, 16, 64, False, True, 16, 16, 64, 64, id="at_bn_16x64_single"),
         pytest.param(32, 32, 64, False, True, 16, 16, 64, 64, id="at_bn_16x64_multi_block"),
         pytest.param(32, 32, 64, False, True, 32, 32, 64, 64, id="at_bn_32x64_single"),
