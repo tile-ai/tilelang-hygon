@@ -304,6 +304,27 @@ def _parse_scale_shape(shape, k_major: bool) -> tuple[int, int]:
     return int(shape[-1]), int(shape[-2])
 
 
+def _scale_slice_layout(layout, region, k_major, gemm_k, gran_k, mmac_k):
+    """Preserve the full allocation stride when consuming a static K slice."""
+    if is_full_region(region):
+        return layout
+    mn, k = region.region[-2:]
+    if not k_major:
+        mn, k = k, mn
+    size_mn, size_k = _parse_scale_shape(region.buffer.shape, k_major)
+    if not all(isinstance(x, tirx.IntImm) for x in (mn.min, mn.extent, k.min, k.extent)):
+        raise ValueError("HCU scale slices require static bounds")
+    if int(mn.min) or int(mn.extent) != size_mn:
+        raise ValueError("HCU scale slices must cover the full MN dimension")
+    start, width = int(k.min), int(k.extent)
+    if start < 0 or start + width > size_k or width != (int(gemm_k) + gran_k - 1) // gran_k:
+        raise ValueError("HCU scale K slice must match the GEMM K extent and fit the scale buffer")
+    if start == 0:
+        return layout
+    dup = 2 if mmac_k == 64 and gran_k >= 64 else 1
+    return f"tl::hcu::ScaleKSlice<{layout}, {start * dup}>"
+
+
 def _make_hcu_operand_fragment(gemm, meta, partition, feeds_a: bool):
     """Construct one operand using the same Python rules as final inference."""
     wm, wn, wk, _min_m, min_n = partition
@@ -448,6 +469,8 @@ class GemmHCUMMAC(GemmBase):
         sfb = self.SFBRegion.buffer
         _scale_m, scale_ka = _parse_scale_shape(sfa.shape, a_k_major)
         _scale_n, scale_kb = _parse_scale_shape(sfb.shape, b_k_major)
+        row_layout_a = _scale_slice_layout(row_layout_a, self.SFARegion, a_k_major, self.K, gran_ka, mmac_k)
+        row_layout_b = _scale_slice_layout(row_layout_b, self.SFBRegion, b_k_major, self.K, gran_kb, mmac_k)
 
         a_from_mls = int(meta.a_from_mls)
         b_from_mls = int(meta.b_from_mls)
