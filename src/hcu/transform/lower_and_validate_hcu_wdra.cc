@@ -566,12 +566,19 @@ private:
   arith::Analyzer analyzer_;
 };
 
-bool IsWaveZero(const PrimExpr &condition) {
+// A guard on a nonexistent wave cannot discharge a slot.
+bool IsSingleWave(const PrimExpr &condition, const PrimExpr &threads) {
   const auto *eq = condition.as<EQNode>();
-  if (!eq || (!is_zero(eq->a) && !is_zero(eq->b))) {
+  const auto *extent = as_const_int(threads);
+  if (!eq || !extent || *extent <= 0) {
     return false;
   }
-  const auto *call = (is_zero(eq->a) ? eq->b : eq->a).as<CallNode>();
+  const bool reversed = eq->a.as<IntImmNode>() != nullptr;
+  const auto *wave = as_const_int(reversed ? eq->a : eq->b);
+  if (!wave || *wave < 0 || *wave > (*extent - 1) / kWaveSize) {
+    return false;
+  }
+  const auto *call = (reversed ? eq->b : eq->a).as<CallNode>();
   if (!call) {
     return false;
   }
@@ -615,11 +622,51 @@ bool CollectExitInvalidations(const Stmt &stmt, arith::Analyzer *analyzer,
              return CollectExitInvalidations(body, analyzer, ids);
            });
   }
-  if (const auto *branch = stmt.as<IfThenElseNode>()) {
-    return !branch->else_case.defined() && IsWaveZero(branch->condition) &&
-           CollectExitInvalidations(branch->then_case, analyzer, ids);
-  }
   return false;
+}
+
+// A wave may wait on and retire several slots in sequence. Keep the whole
+// protocol in place. Process only unconditional statements inside the guard:
+// a conditional or a possibly empty loop cannot prove a slot was retired.
+void TrackWaveCleanup(const Stmt &stmt, const PrimExpr &threads,
+                      arith::Analyzer *analyzer,
+                      CollectHcuABarrierInitIds *pending, bool *synced) {
+  // Non-WDRA kernels may still wrap the CTA body in unit y/z axes.
+  if (const auto *attr = stmt.as<AttrStmtNode>()) {
+    if (attr->attr_key == tirx::attr::thread_extent && is_one(attr->value)) {
+      TrackWaveCleanup(attr->body, threads, analyzer, pending, synced);
+      return;
+    }
+  }
+  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+    for (const Stmt &item : seq->seq) {
+      TrackWaveCleanup(item, threads, analyzer, pending, synced);
+    }
+    return;
+  }
+  const auto *branch = stmt.as<IfThenElseNode>();
+  if (!branch || branch->else_case.defined() ||
+      !IsSingleWave(branch->condition, threads)) {
+    (*pending)(stmt);
+    *synced = IsSharedSync(stmt);
+    return;
+  }
+  Array<Stmt> local{branch->then_case};
+  if (const auto *seq = branch->then_case.as<SeqStmtNode>()) {
+    local = seq->seq;
+  }
+  for (const Stmt &item : local) {
+    std::set<int> handled;
+    if (CollectExitInvalidations(item, analyzer, &handled)) {
+      for (int id : handled) {
+        pending->ids.erase(id);
+      }
+    } else {
+      // A wait or other work prevents reuse of a preceding CTA sync.
+      *synced = false;
+      (*pending)(item);
+    }
+  }
 }
 
 class FinalizeHcuBarriers : public StmtMutator {
@@ -638,16 +685,16 @@ private:
     }
 
     CollectHcuABarrierInitIds collect;
-    if (cleanup_abarriers_) {
-      collect(op->body);
-    }
     Array<Stmt> body{op->body};
     if (const auto *seq = op->body.as<SeqStmtNode>()) {
       body = seq->seq;
     }
     size_t exit_begin = body.size();
     arith::Analyzer analyzer;
+    bool synced = false;
     if (cleanup_abarriers_) {
+      // Only unguarded invalidations can be merged into CTA cleanup.
+      std::set<int> unguarded;
       while (exit_begin > 0) {
         std::set<int> explicit_ids;
         if (!CollectExitInvalidations(body[exit_begin - 1], &analyzer,
@@ -655,16 +702,19 @@ private:
             explicit_ids.empty()) {
           break;
         }
-        collect.ids.insert(explicit_ids.begin(), explicit_ids.end());
+        unguarded.insert(explicit_ids.begin(), explicit_ids.end());
         --exit_begin;
       }
+      // A later init reopens a slot retired by an earlier wave.
+      for (size_t i = 0; i < exit_begin; ++i) {
+        TrackWaveCleanup(body[i], op->value, &analyzer, &collect, &synced);
+      }
+      collect.ids.insert(unguarded.begin(), unguarded.end());
     }
     if (collect.ids.empty() && !require_sync_) {
       return ffi::GetRef<Stmt>(op);
     }
 
-    // Emit the union of initialized and explicitly invalidated slots outside
-    // any wave guard. The CTA has finished using all of them at this point.
     Array<Stmt> work(body.begin(), body.begin() + exit_begin);
     Array<Stmt> cleanup;
     for (int id : collect.ids) {
@@ -673,8 +723,9 @@ private:
     }
     // WDRA and ABarrier cleanup share the same full-CTA rendezvous.
     AttrStmt result = ffi::GetRef<AttrStmt>(op);
-    result.CopyOnWrite()->body = SeqStmt::Flatten(EnsureFinalSharedSync(work),
-                                                  SeqStmt::Flatten(cleanup));
+    result.CopyOnWrite()->body = SeqStmt::Flatten(
+        synced ? SeqStmt::Flatten(work) : EnsureFinalSharedSync(work),
+        SeqStmt::Flatten(cleanup));
     return result;
   }
 };
