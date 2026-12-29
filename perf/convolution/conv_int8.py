@@ -455,12 +455,7 @@ def select_int8_auto_schedule(
     total_blocks = m_blocks * n_blocks
 
     resolved_adaptive = True if use_adaptive_dual_die_layout is None else bool(use_adaptive_dual_die_layout)
-    tail_eligible = (
-        use_s_barrier
-        and not use_dsl_matrix_store
-        and not dual_producer
-        and (block_M, block_N) == (256, 256)
-    )
+    tail_eligible = use_s_barrier and not use_dsl_matrix_store and not dual_producer and (block_M, block_N) == (256, 256)
 
     if use_tail_balance is False or not tail_eligible:
         grid_size = min(num_persistent_blocks, total_blocks)
@@ -787,16 +782,10 @@ def _select_int8_dual_die_layout(
     candidates = [("row", 1)]
     sm = math.sqrt(c_die * block_n / block_m)
     sn = math.sqrt(c_die * block_m / block_n)
-    use_multi_rect_tail = (
-        use_tail_balance
-        and m is not None
-        and oc is not None
-        and full_waves * grid_size < total_blocks
-    )
+    use_multi_rect_tail = use_tail_balance and m is not None and oc is not None and full_waves * grid_size < total_blocks
     for s in sorted({max(1, math.floor(sm)), max(1, math.ceil(sm)), 4, 6, 8}):
-        if 1 < s <= m_blocks:
-            if use_multi_rect_tail or not tail_tiles or (full_waves * grid_size) % (s * n_blocks) == 0:
-                candidates.append(("group_m", s))
+        if 1 < s <= m_blocks and (use_multi_rect_tail or not tail_tiles or (full_waves * grid_size) % (s * n_blocks) == 0):
+            candidates.append(("group_m", s))
     if use_multi_rect_tail or not tail_tiles:
         for s in sorted({max(1, math.floor(sn)), max(1, math.ceil(sn)), 4, 6, 8}):
             if 1 < s <= n_blocks:
@@ -1122,7 +1111,11 @@ def conv_int8_bias_relu(
     tail_n_parts = block_N // effective_tail_n
     tail_parameters_per_lane = effective_tail_n // 32
     group_main_oc_on_die, group_tail_oc_on_die = _int8_die_grouping(
-        group_oc_tiles_on_die, group_tail_oc_tiles_on_die, n_blocks, tail_n_blocks, grid_size,
+        group_oc_tiles_on_die,
+        group_tail_oc_tiles_on_die,
+        n_blocks,
+        tail_n_blocks,
+        grid_size,
     )
     tail_group_width = (
         _int8_tail_group_width(tail_rects, tail_tiles, tail_n_blocks, grid_size)
@@ -1187,12 +1180,16 @@ def conv_int8_bias_relu(
         return T.cast(T.call_pure_extern("int32", "int8_conv::requant_to_int", rounded), "int8")
 
     @T.macro
-    def write_epilogue(accum, ActivationScale, OutputInvScale, ResidualScale, scale_shard, bias_shard, Residual, O, m_start, n_start, wave_base):
+    def write_epilogue(
+        accum, ActivationScale, OutputInvScale, ResidualScale, scale_shard, bias_shard, Residual, O, m_start, n_start, wave_base
+    ):
         T.s_waitcnt(0, "vmcnt")
         activation_scale = ActivationScale[0]
         store_dequant = dequant_store if accum.shape[0] == half_M else f"int8_conv::dequant_store<{tail_store_args}>"
         residual_scale = ResidualScale[0] if has_residual_scale else T.float32(1)
-        store_requant = requant_store if accum.shape[0] == half_M else f"int8_conv::requant_store<{tail_store_args}, {int(has_residual_scale)}>"
+        store_requant = (
+            requant_store if accum.shape[0] == half_M else f"int8_conv::requant_store<{tail_store_args}, {int(has_residual_scale)}>"
+        )
         if use_dsl_matrix_store:
             quantized = T.alloc_fragment((half_M, block_N), "int8")
             store_fragment = T.alloc_fragment((half_M, block_N), "int8")
@@ -1336,18 +1333,16 @@ def conv_int8_bias_relu(
             load_input(A, a0_shared, m_start, channel, sample, slot, phase, A_FREE_PING, A_READY_PING, first_ping)
         if issue_b:
             load_weight(B_filter, b_shared, n_start, channel, sample, slot, phase, first_ping)
-        if dual_producer:
-            if rendezvous:
-                T.sched_barrier(0)
-                T.sync_warp()
-                T.sched_barrier(0)
+        if dual_producer and rendezvous:
+            T.sched_barrier(0)
+            T.sync_warp()
+            T.sched_barrier(0)
         if issue_a:
             load_input(A, a1_shared, m_start + a1_shared.shape[1], channel, sample, slot, phase, A1_FREE_PING, A1_READY_PING, False)
         T.sched_barrier(0)
-        if not dual_producer:
-            if rendezvous:
-                T.sync_warp()
-                T.sched_barrier(0)
+        if not dual_producer and rendezvous:
+            T.sync_warp()
+            T.sched_barrier(0)
 
     @T.macro
     def issue_channel_group(
@@ -1694,29 +1689,56 @@ def conv_int8_bias_relu(
                     consume(a_shared, b_shared, accum, a, b, free, ready, second_consumer, k_base)
                 T.call_extern("tl::set_prio<1>", dtype="void")
                 write_epilogue(
-                    accum, ActivationScale, OutputInvScale, ResidualScale, scale_shard, bias_shard, Residual, O, m_start, n_start, wave_base,
+                    accum,
+                    ActivationScale,
+                    OutputInvScale,
+                    ResidualScale,
+                    scale_shard,
+                    bias_shard,
+                    Residual,
+                    O,
+                    m_start,
+                    n_start,
+                    wave_base,
                 )
                 T.call_extern("tl::set_prio<0>", dtype="void")
-        if tail_tiles:
-            if has_tail_tile:
-                a_tail = T.alloc_fragment((tail_half_m, block_K), "int8")
-                b_tail = T.alloc_fragment((effective_tail_n, block_K), "int8")
-                a_tail_pong = T.alloc_fragment((tail_half_m, block_K), "int8")
-                b_tail_pong = T.alloc_fragment((effective_tail_n, block_K), "int8")
-                accum_tail = T.alloc_fragment((tail_half_m, effective_tail_n), "int32")
-                tail_scale = T.alloc_local((tail_parameters_per_lane,), "float32")
-                tail_bias = T.alloc_local((tail_parameters_per_lane,), "float32")
-                prefetch_parameters(WeightScale, Bias, tail_scale, tail_bias, tail_n_start)
-                consume_s_barrier(
-                    a_tail_shared, b_tail_shared, accum_tail, a_tail, b_tail, a_tail_pong, b_tail_pong,
-                    free, ready, second_consumer, tail_k_base,
-                )
-                T.call_extern("tl::set_prio<1>", dtype="void")
-                write_epilogue(
-                    accum_tail, ActivationScale, OutputInvScale, ResidualScale, tail_scale, tail_bias, Residual, O,
-                    tail_m_start + (tail_half_m if second_consumer else 0), tail_n_start, wave_base,
-                )
-                T.call_extern("tl::set_prio<0>", dtype="void")
+        if tail_tiles and has_tail_tile:
+            a_tail = T.alloc_fragment((tail_half_m, block_K), "int8")
+            b_tail = T.alloc_fragment((effective_tail_n, block_K), "int8")
+            a_tail_pong = T.alloc_fragment((tail_half_m, block_K), "int8")
+            b_tail_pong = T.alloc_fragment((effective_tail_n, block_K), "int8")
+            accum_tail = T.alloc_fragment((tail_half_m, effective_tail_n), "int32")
+            tail_scale = T.alloc_local((tail_parameters_per_lane,), "float32")
+            tail_bias = T.alloc_local((tail_parameters_per_lane,), "float32")
+            prefetch_parameters(WeightScale, Bias, tail_scale, tail_bias, tail_n_start)
+            consume_s_barrier(
+                a_tail_shared,
+                b_tail_shared,
+                accum_tail,
+                a_tail,
+                b_tail,
+                a_tail_pong,
+                b_tail_pong,
+                free,
+                ready,
+                second_consumer,
+                tail_k_base,
+            )
+            T.call_extern("tl::set_prio<1>", dtype="void")
+            write_epilogue(
+                accum_tail,
+                ActivationScale,
+                OutputInvScale,
+                ResidualScale,
+                tail_scale,
+                tail_bias,
+                Residual,
+                O,
+                tail_m_start + (tail_half_m if second_consumer else 0),
+                tail_n_start,
+                wave_base,
+            )
+            T.call_extern("tl::set_prio<0>", dtype="void")
 
     @T.macro
     def run_wasp(A, B, ActivationScale, WeightScale, Bias, OutputInvScale, ResidualScale, Residual, O):
@@ -1746,9 +1768,7 @@ def conv_int8_bias_relu(
             a0_tail_shared = T.view(a0_shared, (2 * tail_m_parts, tail_half_m, block_K)) if tail_tiles else a0_shared
             a1_tail_shared = T.view(a1_shared, (2 * tail_m_parts, tail_half_m, block_K)) if tail_tiles else a1_shared
             b_tail_shared = (
-                T.view(b_shared, (2 * tail_n_parts, effective_tail_n, block_K))
-                if tail_tiles and effective_tail_n != block_N
-                else b_shared
+                T.view(b_shared, (2 * tail_n_parts, effective_tail_n, block_K)) if tail_tiles and effective_tail_n != block_N else b_shared
             )
             tail_id = (
                 _int8_grouped_tail_id(raw_block_id, tail_group_width, grid_size)
@@ -1846,13 +1866,21 @@ def conv_int8_bias_relu(
                                         False,
                                         False,
                                     )
-                if tail_tiles:
-                    if has_tail_tile:
-                        tail_parent = tail_m_start // block_M * n_blocks + tail_n_start // block_N
-                        produce_s_barrier(
-                            A, B_filter, a0_tail_shared, a1_tail_shared, b_tail_shared,
-                            tail_m_start, tail_n_start, tail_parent, tail_k_base, True, True,
-                        )
+                if tail_tiles and has_tail_tile:
+                    tail_parent = tail_m_start // block_M * n_blocks + tail_n_start // block_N
+                    produce_s_barrier(
+                        A,
+                        B_filter,
+                        a0_tail_shared,
+                        a1_tail_shared,
+                        b_tail_shared,
+                        tail_m_start,
+                        tail_n_start,
+                        tail_parent,
+                        tail_k_base,
+                        True,
+                        True,
+                    )
             elif dual_producer and tx < producer_threads:
                 T.set_max_nreg(producer_regs, 0)
                 produce_s_barrier_tiles(A, B_filter, a0_shared, a1_shared, b_shared, block_id, block_count, False, True)

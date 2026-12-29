@@ -3,7 +3,6 @@
 """Cached PyTorch interface for HCU BF16 Conv3d."""
 
 from functools import lru_cache
-from typing import Optional, Tuple, Union
 
 import torch
 import tilelang
@@ -43,10 +42,10 @@ def _cached_general_runner(
     H: int,
     W: int,
     OC: int,
-    kernel_size: Tuple[int, int, int],
-    stride: Tuple[int, int, int] = (1, 1, 1),
-    padding: Tuple[int, int, int] = (0, 0, 0),
-    dilation: Tuple[int, int, int] = (1, 1, 1),
+    kernel_size: tuple[int, int, int],
+    stride: tuple[int, int, int] = (1, 1, 1),
+    padding: tuple[int, int, int] = (0, 0, 0),
+    dilation: tuple[int, int, int] = (1, 1, 1),
     has_bias: bool = True,
     block_M: int = 128,
     block_N: int = 128,
@@ -117,12 +116,12 @@ def get_conv3d_bf16_kernel(
 def conv3d_bf16(
     x: torch.Tensor,
     weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
+    bias: torch.Tensor | None = None,
     *,
-    stride: Union[int, Tuple[int, int, int]] = 1,
-    padding: Union[int, Tuple[int, int, int]] = 0,
-    dilation: Union[int, Tuple[int, int, int]] = 1,
-    num_persistent_blocks: Optional[int] = None,
+    stride: int | tuple[int, int, int] = 1,
+    padding: int | tuple[int, int, int] = 0,
+    dilation: int | tuple[int, int, int] = 1,
+    num_persistent_blocks: int | None = None,
     auto_schedule: bool = True,
     **kernel_opts,
 ) -> torch.Tensor:
@@ -151,8 +150,7 @@ def conv3d_bf16(
     dil = _triple(dilation)
     if min(st) <= 0 or min(dil) <= 0 or min(pad) < 0:
         raise ValueError("stride and dilation must be positive and padding nonnegative")
-    if any(size + 2 * padding_dim <= rate * (width - 1)
-           for size, padding_dim, rate, width in zip(x.shape[2:], pad, dil, weight.shape[2:])):
+    if any(size + 2 * padding_dim <= rate * (width - 1) for size, padding_dim, rate, width in zip(x.shape[2:], pad, dil, weight.shape[2:])):
         raise ValueError("effective kernel exceeds padded input")
 
     device_index = x.device.index if x.device.type == "cuda" else None
