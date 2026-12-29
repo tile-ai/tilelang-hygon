@@ -640,6 +640,9 @@ private:
             return StmtExprMutator::VisitStmt_(op);
           }
           auto annotations = call->annotations;
+          if (has_linear_wdra_waves_) {
+            annotations.Set(attr::kScaleHardwareWaveId, Integer(1));
+          }
           if (gemm->sfaRegion_.defined()) {
             const Buffer &sfa = gemm->sfaRegion_->buffer;
             auto it = row_base_vars_.find(sfa);

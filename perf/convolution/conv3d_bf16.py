@@ -3,7 +3,6 @@
 """HCU BF16 Conv3d kernels and scheduling helpers."""
 
 import math
-from typing import Tuple, Union
 
 import tilelang as tl
 import tilelang.hcu.language as T
@@ -182,7 +181,7 @@ TL_DEVICE void store_bf16_m32(const float *src, const void *bias_ptr_v,
 """
 
 
-def _triple(v: Union[int, Tuple[int, int, int]]) -> Tuple[int, int, int]:
+def _triple(v: int | tuple[int, int, int]) -> tuple[int, int, int]:
     if type(v) is int:
         return (v, v, v)
     if not isinstance(v, (list, tuple)) or len(v) != 3 or any(type(part) is not int for part in v):
@@ -194,11 +193,11 @@ def conv3d_out_shape(
     D: int,
     H: int,
     W: int,
-    kernel_size: Tuple[int, int, int],
-    stride: Tuple[int, int, int],
-    padding: Tuple[int, int, int],
-    dilation: Tuple[int, int, int],
-) -> Tuple[int, int, int]:
+    kernel_size: tuple[int, int, int],
+    stride: tuple[int, int, int],
+    padding: tuple[int, int, int],
+    dilation: tuple[int, int, int],
+) -> tuple[int, int, int]:
     kd, kh, kw = kernel_size
     sd, sh, sw = stride
     pd, ph, pw = padding
@@ -213,17 +212,12 @@ def is_zerocopy_patchembed(
     D: int,
     H: int,
     W: int,
-    kernel_size: Tuple[int, int, int],
-    stride: Tuple[int, int, int],
-    padding: Tuple[int, int, int],
-    dilation: Tuple[int, int, int],
+    kernel_size: tuple[int, int, int],
+    stride: tuple[int, int, int],
+    padding: tuple[int, int, int],
+    dilation: tuple[int, int, int],
 ) -> bool:
-    return (
-        (D, H, W) == kernel_size
-        and stride == kernel_size
-        and padding == (0, 0, 0)
-        and dilation == (1, 1, 1)
-    )
+    return kernel_size == (D, H, W) and stride == kernel_size and padding == (0, 0, 0) and dilation == (1, 1, 1)
 
 
 def _map_tile_id_py(tid, m_tiles, n_tiles, layout_kind, group_size):
@@ -290,9 +284,7 @@ def _select_adaptive_tile_layout(m_tiles, n_tiles, grid_x, full_m, full_n, activ
     return best
 
 
-def _plan_tail_balance(
-    total_blocks, num_persistent_blocks, block_M, block_N, use_tail_balance, num_stages, allow_m64=True
-):
+def _plan_tail_balance(total_blocks, num_persistent_blocks, block_M, block_N, use_tail_balance, num_stages, allow_m64=True):
     """Plan a two-level or tail-only split for a partial persistent round."""
     if not (use_tail_balance and num_stages in (2, 4) and block_M == 256 and block_N in (128, 256)):
         return None
@@ -369,9 +361,7 @@ def gemm_bf16_wasp_bias(
     n_blocks = tl.cdiv(N, block_N)
     total_blocks = m_blocks * n_blocks
 
-    tail_plan = _plan_tail_balance(
-        total_blocks, num_persistent_blocks, block_M, block_N, use_tail_balance, num_stages, allow_m64=True
-    )
+    tail_plan = _plan_tail_balance(total_blocks, num_persistent_blocks, block_M, block_N, use_tail_balance, num_stages, allow_m64=True)
     lo_only = tail_plan is not None and tail_plan["lo_only"]
     if lo_only:
         grid_size = tail_plan["n2_tiles"]
@@ -380,16 +370,9 @@ def gemm_bf16_wasp_bias(
     l1_limit = tail_plan["n1_tiles"] if tail_plan is not None else total_blocks
     full_rounds, last_round_ctas = divmod(l1_limit, grid_size)
 
-    group_oc_tiles_on_die = (
-        group_oc_tiles_on_die
-        and n_blocks > 1
-        and grid_size >= 4
-        and grid_size % 2 == 0
-    )
+    group_oc_tiles_on_die = group_oc_tiles_on_die and n_blocks > 1 and grid_size >= 4 and grid_size % 2 == 0
     if use_tail_balance and not lo_only and not group_oc_tiles_on_die:
-        tile_layout_kind, tile_group_size = _select_adaptive_tile_layout(
-            m_blocks, n_blocks, grid_size, block_M, block_N, l1_limit
-        )
+        tile_layout_kind, tile_group_size = _select_adaptive_tile_layout(m_blocks, n_blocks, grid_size, block_M, block_N, l1_limit)
     else:
         tile_layout_kind, tile_group_size = "row", 1
 
@@ -428,7 +411,17 @@ def gemm_bf16_wasp_bias(
 
     @T.macro
     def producer_step(
-        A, B, A0_shared, A1_shared, B_shared, m_base, n_base, cur_half_m, step_idx, phase_base, rendezvous,
+        A,
+        B,
+        A0_shared,
+        A1_shared,
+        B_shared,
+        m_base,
+        n_base,
+        cur_half_m,
+        step_idx,
+        phase_base,
+        rendezvous,
     ):
         gstep = phase_base + step_idx
         slot = gstep & stage_mask
@@ -483,7 +476,19 @@ def gemm_bf16_wasp_bias(
 
     @T.macro
     def consume_cta_pair(
-        a_shared, b_shared, a, b, a_pong, b_pong, accum, a_free, a_ready, is_c1, ping_step, first, next_pair,
+        a_shared,
+        b_shared,
+        a,
+        b,
+        a_pong,
+        b_pong,
+        accum,
+        a_free,
+        a_ready,
+        is_c1,
+        ping_step,
+        first,
+        next_pair,
     ):
         pong_step = ping_step + 1
         read_slot(a_shared, b_shared, a, b, ping_step & 1, (ping_step >> 1) & 1, a_free, a_ready, is_c1)
@@ -508,9 +513,19 @@ def gemm_bf16_wasp_bias(
 
     @T.macro
     def consumer_group_tile(
-        A_half_shared, B_shared, A_frag, B_frag, C_loc,
-        Bias, C_out, m_base, n_base, cur_half_m, k_base_step,
-        is_c1, store_fn_name,
+        A_half_shared,
+        B_shared,
+        A_frag,
+        B_frag,
+        C_loc,
+        Bias,
+        C_out,
+        m_base,
+        n_base,
+        cur_half_m,
+        k_base_step,
+        is_c1,
+        store_fn_name,
     ):
         a_off = cur_half_m if is_c1 else 0
         wave_base = 8 if is_c1 else 4
@@ -522,27 +537,66 @@ def gemm_bf16_wasp_bias(
             a_pong = T.alloc_fragment(A_frag.shape, dtype)
             b_pong = T.alloc_fragment(B_frag.shape, dtype)
             consume_cta_pair(
-                A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                a_free, a_ready, is_c1, k_base_step, True, full_k_pairs > 1,
+                A_half_shared,
+                B_shared,
+                A_frag,
+                B_frag,
+                a_pong,
+                b_pong,
+                C_loc,
+                a_free,
+                a_ready,
+                is_c1,
+                k_base_step,
+                True,
+                full_k_pairs > 1,
             )
             loop_end = full_k_pairs - 1 if is_c1 else full_k_pairs
             if loop_end > 1:
                 for pair in T.Serial(1, loop_end, annotations={"tl.hcu_loop_unroll_disable": True}):
                     consume_cta_pair(
-                        A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                        a_free, a_ready, is_c1, k_base_step + pair * 2, False, True,
+                        A_half_shared,
+                        B_shared,
+                        A_frag,
+                        B_frag,
+                        a_pong,
+                        b_pong,
+                        C_loc,
+                        a_free,
+                        a_ready,
+                        is_c1,
+                        k_base_step + pair * 2,
+                        False,
+                        True,
                     )
             if is_c1 and full_k_pairs > 1:
                 consume_cta_pair(
-                    A_half_shared, B_shared, A_frag, B_frag, a_pong, b_pong, C_loc,
-                    a_free, a_ready, is_c1, k_base_step + (full_k_pairs - 1) * 2, False, False,
+                    A_half_shared,
+                    B_shared,
+                    A_frag,
+                    B_frag,
+                    a_pong,
+                    b_pong,
+                    C_loc,
+                    a_free,
+                    a_ready,
+                    is_c1,
+                    k_base_step + (full_k_pairs - 1) * 2,
+                    False,
+                    False,
                 )
         if steps % 2:
             s_last = k_base_step + steps - 1
             read_slot(
-                A_half_shared, B_shared, A_frag, B_frag,
-                s_last & stage_mask, (s_last >> phase_shift) & 1,
-                a_free, a_ready, is_c1,
+                A_half_shared,
+                B_shared,
+                A_frag,
+                B_frag,
+                s_last & stage_mask,
+                (s_last >> phase_shift) & 1,
+                a_free,
+                a_ready,
+                is_c1,
             )
             T.gemm(A_frag, B_frag, C_loc, clear_accum=(steps == 1), transpose_B=True, k_pack=1, annotations=mmac_annotations)
         T.sched_barrier(0)
@@ -569,11 +623,7 @@ def gemm_bf16_wasp_bias(
     ):
         with T.Kernel(grid_size, threads=threads) as raw_block_id:
             tx = T.get_thread_binding()
-            block_id = (
-                (raw_block_id & 1) * (grid_size // 2) + (raw_block_id >> 1)
-                if group_oc_tiles_on_die
-                else raw_block_id
-            )
+            block_id = (raw_block_id & 1) * (grid_size // 2) + (raw_block_id >> 1) if group_oc_tiles_on_die else raw_block_id
             l1_iters = full_rounds + T.if_then_else(block_id < last_round_ctas, 1, 0) if last_round_ctas else full_rounds
 
             if lo_only:
@@ -643,17 +693,16 @@ def gemm_bf16_wasp_bias(
                         n_base = bx * block_N
                         pbase = (block_iter * steps) & period_mask
                         produce_tile(A, B, a0_shared, a1_shared, b_shared, m_base, n_base, half_M, pbase)
-                    if tail_plan is not None and not tail_plan["lo_only"]:
-                        if block_id < tail_plan["n2_tiles"]:
-                            T.sync_warp()
-                            l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
-                            parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
-                            sub_id = block_id % tail_plan["factor"]
-                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
-                            n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
-                            pbase = (l1_iters * steps) & period_mask
-                            produce_tile(A, B, a0_l2_shared, a1_l2_shared, b_l2_shared, m_base, n_base, l2_hm, pbase)
+                    if tail_plan is not None and not tail_plan["lo_only"] and block_id < tail_plan["n2_tiles"]:
+                        T.sync_warp()
+                        l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
+                        parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
+                        sub_id = block_id % tail_plan["factor"]
+                        p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
+                        n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
+                        pbase = (l1_iters * steps) & period_mask
+                        produce_tile(A, B, a0_l2_shared, a1_l2_shared, b_l2_shared, m_base, n_base, l2_hm, pbase)
 
             elif tx < consumer0_tx:
                 T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
@@ -664,8 +713,19 @@ def gemm_bf16_wasp_bias(
 
                 if lo_only:
                     consumer_group_tile(
-                        a0_shared, b_shared, A_l2_c0, B_l2_c0, C_l2_0,
-                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, False, l2_store_fn,
+                        a0_shared,
+                        b_shared,
+                        A_l2_c0,
+                        B_l2_c0,
+                        C_l2_0,
+                        Bias,
+                        C,
+                        lo_m_base,
+                        lo_n_base,
+                        l2_hm,
+                        0,
+                        False,
+                        l2_store_fn,
                     )
                 else:
                     for block_iter in T.Serial(l1_iters):
@@ -675,23 +735,44 @@ def gemm_bf16_wasp_bias(
                         n_base = bx * block_N
                         pbase = (block_iter * steps) & period_mask
                         consumer_group_tile(
-                            a0_shared, b_shared, A_c0, B_c0, C_loc0,
-                            Bias, C, m_base, n_base, half_M, pbase, False, l1_store_fn,
+                            a0_shared,
+                            b_shared,
+                            A_c0,
+                            B_c0,
+                            C_loc0,
+                            Bias,
+                            C,
+                            m_base,
+                            n_base,
+                            half_M,
+                            pbase,
+                            False,
+                            l1_store_fn,
                         )
-                    if tail_plan is not None and not tail_plan["lo_only"]:
-                        if block_id < tail_plan["n2_tiles"]:
-                            T.sync_warp()
-                            l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
-                            parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
-                            sub_id = block_id % tail_plan["factor"]
-                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
-                            n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
-                            pbase = (l1_iters * steps) & period_mask
-                            consumer_group_tile(
-                                a0_l2_shared, b_l2_shared, A_l2_c0, B_l2_c0, C_l2_0,
-                                Bias, C, m_base, n_base, l2_hm, pbase, False, l2_store_fn,
-                            )
+                    if tail_plan is not None and not tail_plan["lo_only"] and block_id < tail_plan["n2_tiles"]:
+                        T.sync_warp()
+                        l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
+                        parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
+                        sub_id = block_id % tail_plan["factor"]
+                        p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
+                        n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
+                        pbase = (l1_iters * steps) & period_mask
+                        consumer_group_tile(
+                            a0_l2_shared,
+                            b_l2_shared,
+                            A_l2_c0,
+                            B_l2_c0,
+                            C_l2_0,
+                            Bias,
+                            C,
+                            m_base,
+                            n_base,
+                            l2_hm,
+                            pbase,
+                            False,
+                            l2_store_fn,
+                        )
 
             else:
                 T.set_max_nreg(MLS_CONSUMER_MAX_NREG_3BR, 0)
@@ -702,8 +783,19 @@ def gemm_bf16_wasp_bias(
 
                 if lo_only:
                     consumer_group_tile(
-                        a1_shared, b_shared, A_l2_c1, B_l2_c1, C_l2_1,
-                        Bias, C, lo_m_base, lo_n_base, l2_hm, 0, True, l2_store_fn,
+                        a1_shared,
+                        b_shared,
+                        A_l2_c1,
+                        B_l2_c1,
+                        C_l2_1,
+                        Bias,
+                        C,
+                        lo_m_base,
+                        lo_n_base,
+                        l2_hm,
+                        0,
+                        True,
+                        l2_store_fn,
                     )
                 else:
                     for block_iter in T.Serial(l1_iters):
@@ -713,23 +805,44 @@ def gemm_bf16_wasp_bias(
                         n_base = bx * block_N
                         pbase = (block_iter * steps) & period_mask
                         consumer_group_tile(
-                            a1_shared, b_shared, A_c1, B_c1, C_loc1,
-                            Bias, C, m_base, n_base, half_M, pbase, True, l1_store_fn,
+                            a1_shared,
+                            b_shared,
+                            A_c1,
+                            B_c1,
+                            C_loc1,
+                            Bias,
+                            C,
+                            m_base,
+                            n_base,
+                            half_M,
+                            pbase,
+                            True,
+                            l1_store_fn,
                         )
-                    if tail_plan is not None and not tail_plan["lo_only"]:
-                        if block_id < tail_plan["n2_tiles"]:
-                            T.sync_warp()
-                            l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
-                            parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
-                            sub_id = block_id % tail_plan["factor"]
-                            p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
-                            m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
-                            n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
-                            pbase = (l1_iters * steps) & period_mask
-                            consumer_group_tile(
-                                a1_l2_shared, b_l2_shared, A_l2_c1, B_l2_c1, C_l2_1,
-                                Bias, C, m_base, n_base, l2_hm, pbase, True, l2_store_fn,
-                            )
+                    if tail_plan is not None and not tail_plan["lo_only"] and block_id < tail_plan["n2_tiles"]:
+                        T.sync_warp()
+                        l2_bm, l2_bn, l2_hm = tail_plan["l2_block_m"], tail_plan["l2_block_n"], tail_plan["l2_half_m"]
+                        parent_tid = tail_plan["n1_tiles"] + block_id // tail_plan["factor"]
+                        sub_id = block_id % tail_plan["factor"]
+                        p_by, p_bx = _map_tile_id_tir(parent_tid, m_blocks, n_blocks, tile_layout_kind, tile_group_size)
+                        m_base = p_by * block_M + (sub_id // tail_plan["sub_n"]) * l2_bm
+                        n_base = p_bx * block_N + (sub_id % tail_plan["sub_n"]) * l2_bn
+                        pbase = (l1_iters * steps) & period_mask
+                        consumer_group_tile(
+                            a1_l2_shared,
+                            b_l2_shared,
+                            A_l2_c1,
+                            B_l2_c1,
+                            C_l2_1,
+                            Bias,
+                            C,
+                            m_base,
+                            n_base,
+                            l2_hm,
+                            pbase,
+                            True,
+                            l2_store_fn,
+                        )
 
     return _gemm_bf16_wasp.with_attr("global_symbol", "_gemm_bf16_wasp_s_barrier")
 
@@ -741,10 +854,10 @@ def _make_general_conv3d_prim_func(
     H: int,
     W: int,
     OC: int,
-    kernel_size: Tuple[int, int, int],
-    stride: Tuple[int, int, int],
-    padding: Tuple[int, int, int],
-    dilation: Tuple[int, int, int],
+    kernel_size: tuple[int, int, int],
+    stride: tuple[int, int, int],
+    padding: tuple[int, int, int],
+    dilation: tuple[int, int, int],
     has_bias: bool = True,
     block_M: int = 128,
     block_N: int = 128,
@@ -795,14 +908,7 @@ def _make_general_conv3d_prim_func(
             iw_idx = ow_idx * SW - PW + kw_idx * DW
 
             in_bounds = (
-                (m < M)
-                and (k < K)
-                and (id_idx >= 0)
-                and (id_idx < D)
-                and (ih_idx >= 0)
-                and (ih_idx < H)
-                and (iw_idx >= 0)
-                and (iw_idx < W)
+                (m < M) and (k < K) and (id_idx >= 0) and (id_idx < D) and (ih_idx >= 0) and (ih_idx < H) and (iw_idx >= 0) and (iw_idx < W)
             )
             dst[i, j] = tl_lang.if_then_else(
                 in_bounds,
@@ -874,6 +980,7 @@ def _make_general_conv3d_prim_func(
             tl_lang.gemm(A_s, B_s, C_local, k_pack=k_pack, transpose_B=True)
 
     if has_bias:
+
         @tl_lang.prim_func
         def conv3d_general_bias(
             X: tl_lang.Tensor((N, IC, D, H, W), dtype),
@@ -907,6 +1014,7 @@ def _make_general_conv3d_prim_func(
 
         return conv3d_general_bias
     else:
+
         @tl_lang.prim_func
         def conv3d_general_nobias(
             X: tl_lang.Tensor((N, IC, D, H, W), dtype),
@@ -949,7 +1057,7 @@ def select_bf16_auto_schedule(M: int, N: int, K: int, num_cus: int) -> dict:
 
     m_blocks = (M + block_M - 1) // block_M
     n_blocks = (N + block_N - 1) // block_N
-    die_swizzle = (num_cus >= 96 and (m_blocks * n_blocks) >= num_cus)
+    die_swizzle = num_cus >= 96 and (m_blocks * n_blocks) >= num_cus
     if num_cus == 96 and (M, N, K) == (784, 1152, 1536):
         die_swizzle = True
 

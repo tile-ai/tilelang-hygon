@@ -34,6 +34,24 @@ requires_blockscaled = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("k_major", [True, False])
+def test_scale_k_slice_layout(k_major):
+    from tilelang.hcu.op.gemm.gemm_hcu_mmac import _scale_slice_layout
+
+    scale = tvm.tirx.decl_buffer((64, 4) if k_major else (4, 64), "uint8", scope="shared.scale")
+
+    def layout(start, end):
+        region = scale[:, start:end] if k_major else scale[start:end, :]
+        return _scale_slice_layout("Layout", region, k_major, 64, 32, 32)
+
+    assert layout(0, 2) == "Layout"
+    assert layout(2, 4) == "tl::hcu::ScaleKSlice<Layout, 2>"
+    with pytest.raises(ValueError, match="scale K slice"):
+        layout(2, 3)
+    with pytest.raises(ValueError, match="scale K slice"):
+        layout(3, 5)
+
+
 def _fp4_e2m1fn_decode(logical: torch.Tensor) -> torch.Tensor:
     """Decode E2M1 nibbles to float32 (CPU/GPU)."""
     table = torch.tensor(

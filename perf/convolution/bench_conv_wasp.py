@@ -57,8 +57,16 @@ MMAC_K = {"fp16": 16, "int8": 32}
 
 
 def _case_label(
-    dtype, case, dsl_matrix_store, use_s_barrier, residual=False, tail_balance=False,
-    tail_balance_m=128, block_k=None, residual_scale=None, group_tail_oc_tiles_on_die=None,
+    dtype,
+    case,
+    dsl_matrix_store,
+    use_s_barrier,
+    residual=False,
+    tail_balance=False,
+    tail_balance_m=128,
+    block_k=None,
+    residual_scale=None,
+    group_tail_oc_tiles_on_die=None,
     auto_schedule=False,
 ):
     if dtype == "fp16":
@@ -121,8 +129,16 @@ def run_case(args, directory):
     group_tail_oc_tiles_on_die = getattr(args, "group_tail_oc_tiles_on_die", None)
     auto_schedule = bool(getattr(args, "auto_schedule", False))
     label = _case_label(
-        args.dtype, args.case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
-        args.tail_balance_m, args.block_k, args.residual_scale, group_tail_oc_tiles_on_die,
+        args.dtype,
+        args.case,
+        args.dsl_matrix_store,
+        args.s_barrier,
+        args.residual,
+        args.tail_balance,
+        args.tail_balance_m,
+        args.block_k,
+        args.residual_scale,
+        group_tail_oc_tiles_on_die,
         auto_schedule=auto_schedule,
     )
     if is_int8:
@@ -204,7 +220,15 @@ def run_case(args, directory):
                 extra_tiles = auto_plan["total_blocks"] - tiles_per_cta * grid_size
         else:
             balanced_tiles = _int8_tail_balance_count(
-                m, oc, bm, bn, grid_size, args.tail_balance, args.s_barrier, args.dsl_matrix_store, tail_m=args.tail_balance_m,
+                m,
+                oc,
+                bm,
+                bn,
+                grid_size,
+                args.tail_balance,
+                args.s_barrier,
+                args.dsl_matrix_store,
+                tail_m=args.tail_balance_m,
             )
             if balanced_tiles:
                 extra_tiles = balanced_tiles
@@ -391,7 +415,10 @@ def main():
         help="enable automatic dual-die layout and tail tier selection (INT8 only)",
     )
     parser.add_argument(
-        "--tail-balance-m", type=int, choices=(64, 128), default=128,
+        "--tail-balance-m",
+        type=int,
+        choices=(64, 128),
+        default=128,
         help="tail tile rows; 64 supports FP16 or INT8 output (with or without residual)",
     )
     parser.add_argument(
@@ -449,7 +476,9 @@ def main():
     if args.residual and args.dtype != "int8":
         parser.error("--residual requires INT8")
     if args.residual_scale is not None and (
-        not args.residual or not math.isfinite(args.residual_scale) or args.residual_scale <= 0
+        not args.residual
+        or not math.isfinite(args.residual_scale)
+        or args.residual_scale <= 0
         or any(not CASES[args.dtype][case].get("requantize") for case in selected_cases)
     ):
         parser.error("--residual-scale requires --residual, INT8 output and a positive finite scale")
@@ -477,8 +506,16 @@ def main():
     results = []
     for case in selected_cases:
         name = _case_label(
-            args.dtype, case, args.dsl_matrix_store, args.s_barrier, args.residual, args.tail_balance,
-            args.tail_balance_m, args.block_k, args.residual_scale, args.group_tail_oc_tiles_on_die,
+            args.dtype,
+            case,
+            args.dsl_matrix_store,
+            args.s_barrier,
+            args.residual,
+            args.tail_balance,
+            args.tail_balance_m,
+            args.block_k,
+            args.residual_scale,
+            args.group_tail_oc_tiles_on_die,
             auto_schedule=args.auto_schedule,
         )
         case_dir = directory / name

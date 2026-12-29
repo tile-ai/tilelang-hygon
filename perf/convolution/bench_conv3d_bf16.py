@@ -35,8 +35,12 @@ def run_shapes(shapes, variant, num_cus, warmup, repeat):
         b_cpu = (torch.randn(OUT_CHANNELS, dtype=torch.float32) * 0.25).to(torch.bfloat16)
 
         ref_fp32 = F.conv3d(
-            x_cpu.float(), w_cpu.float(), b_cpu.float(),
-            stride=(2, 16, 16), padding=0, dilation=1,
+            x_cpu.float(),
+            w_cpu.float(),
+            b_cpu.float(),
+            stride=(2, 16, 16),
+            padding=0,
+            dilation=1,
         )
         ref_bf16 = ref_fp32.to(torch.bfloat16).float()
 
@@ -46,9 +50,14 @@ def run_shapes(shapes, variant, num_cus, warmup, repeat):
 
         print(f"\n--- Launching {num_cus} CUs M={rows} variant={variant} {schedule} ---", flush=True)
         out = conv3d_bf16(
-            x, w, b,
-            stride=(2, 16, 16), padding=0, dilation=1,
-            num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+            x,
+            w,
+            b,
+            stride=(2, 16, 16),
+            padding=0,
+            dilation=1,
+            num_persistent_blocks=num_cus,
+            auto_schedule=variant == "auto",
             **schedule,
         )
         torch.cuda.synchronize()
@@ -62,9 +71,14 @@ def run_shapes(shapes, variant, num_cus, warmup, repeat):
         if repeat > 0:
             for _ in range(warmup):
                 conv3d_bf16(
-                    x, w, b,
-                    stride=(2, 16, 16), padding=0, dilation=1,
-                    num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+                    x,
+                    w,
+                    b,
+                    stride=(2, 16, 16),
+                    padding=0,
+                    dilation=1,
+                    num_persistent_blocks=num_cus,
+                    auto_schedule=variant == "auto",
                     **schedule,
                 )
             start = torch.cuda.Event(enable_timing=True)
@@ -72,9 +86,14 @@ def run_shapes(shapes, variant, num_cus, warmup, repeat):
             start.record()
             for _ in range(repeat):
                 conv3d_bf16(
-                    x, w, b,
-                    stride=(2, 16, 16), padding=0, dilation=1,
-                    num_persistent_blocks=num_cus, auto_schedule=variant == "auto",
+                    x,
+                    w,
+                    b,
+                    stride=(2, 16, 16),
+                    padding=0,
+                    dilation=1,
+                    num_persistent_blocks=num_cus,
+                    auto_schedule=variant == "auto",
                     **schedule,
                 )
             end.record()
@@ -95,7 +114,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--m", type=int, choices=SHAPES, help="one M instead of all five")
     parser.add_argument(
-        "--variant", choices=("auto", *VARIANTS), default="auto",
+        "--variant",
+        choices=("auto", *VARIANTS),
+        default="auto",
         help="manual variants (a/b/b-noswizzle) require M=12544",
     )
     parser.add_argument("--num-cus", type=int, default=None, help="persistent CTA count (default: device CU count)")

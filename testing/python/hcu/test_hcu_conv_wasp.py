@@ -194,13 +194,16 @@ def test_int8_api_cache_keys_and_default_grid(fake_compiler, monkeypatch):
         resolved_tail = calls[-1][1]["use_tail_balance"]
         resolved_m = calls[-1][1]["tail_balance_m"]
         resolved_n = calls[-1][1]["tail_balance_n"]
-        assert get_kernel(
-            *shape,
-            use_adaptive_dual_die_layout=True,
-            use_tail_balance=resolved_tail,
-            tail_balance_m=resolved_m,
-            tail_balance_n=resolved_n,
-        ) is auto_k
+        assert (
+            get_kernel(
+                *shape,
+                use_adaptive_dual_die_layout=True,
+                use_tail_balance=resolved_tail,
+                tail_balance_m=resolved_m,
+                tail_balance_n=resolved_n,
+            )
+            is auto_k
+        )
         assert get_kernel(*shape, device=1) is not kernel
         assert get_kernel(*shape, block_N=128) is not kernel
         assert get_kernel(128, *shape[1:]) is not kernel
@@ -305,7 +308,11 @@ def test_int8_api_residual_cache_keys(fake_compiler, monkeypatch):
         assert k_tail is not k_res
         assert conv_int8_api.get_conv_int8_kernel(*shape, has_residual=True, use_tail_balance=True) is k_tail
         k_small = conv_int8_api.get_conv_int8_kernel(
-            *shape, requantize=True, has_residual=True, use_tail_balance=True, tail_balance_m=64,
+            *shape,
+            requantize=True,
+            has_residual=True,
+            use_tail_balance=True,
+            tail_balance_m=64,
         )
         assert k_small is not conv_int8_api.get_conv_int8_kernel(*shape, requantize=True, has_residual=True, use_tail_balance=True)
         assert len(calls) == 5
@@ -360,14 +367,17 @@ def test_int8_api_residual_validation():
             x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 128), dtype=torch.float16, device=device)
         )
     with pytest.raises(ValueError, match="same CUDA/HIP device"):
-        conv_int8_api.conv2d_int8_bias_relu(
-            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16)
-        )
+        conv_int8_api.conv2d_int8_bias_relu(x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16))
     with pytest.raises(ValueError, match="residual_scale requires INT8 residual"):
         conv_int8_api.conv2d_int8_bias_relu(x, w, act_scale, w_scale, bias, residual_scale=out_inv_scale)
     with pytest.raises(ValueError, match="residual_scale requires INT8 residual"):
         conv_int8_api.conv2d_int8_bias_relu(
-            x, w, act_scale, w_scale, bias, residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16, device=device),
+            x,
+            w,
+            act_scale,
+            w_scale,
+            bias,
+            residual=torch.zeros((1, 16, 16, 256), dtype=torch.float16, device=device),
             residual_scale=out_inv_scale,
         )
     residual = torch.zeros((1, 16, 16, 256), dtype=torch.int8, device=device)
@@ -378,7 +388,14 @@ def test_int8_api_residual_validation():
     ):
         with pytest.raises(ValueError, match=match):
             conv_int8_api.conv2d_int8_bias_relu(
-                x, w, act_scale, w_scale, bias, output_inv_scale=out_inv_scale, residual=residual, residual_scale=scale,
+                x,
+                w,
+                act_scale,
+                w_scale,
+                bias,
+                output_inv_scale=out_inv_scale,
+                residual=residual,
+                residual_scale=scale,
             )
 
 
@@ -472,13 +489,28 @@ def test_int8_s_barrier_rolled_pairs(ic, kh, dual):
     weight = torch.randint(-4, 5, (256, kh, kh, ic), generator=gen, dtype=torch.int8)
     scale = (torch.arange(256) % 5 + 1).float() / 64
     bias = (torch.arange(256) % 7 - 3).float() / 4
-    acc = torch.nn.functional.conv2d(
-        x.permute(0, 3, 1, 2).float(), weight.permute(0, 3, 1, 2).float(), padding=kh // 2,
-    ).permute(0, 2, 3, 1).reshape(-1, 256)
+    acc = (
+        torch.nn.functional.conv2d(
+            x.permute(0, 3, 1, 2).float(),
+            weight.permute(0, 3, 1, 2).float(),
+            padding=kh // 2,
+        )
+        .permute(0, 2, 3, 1)
+        .reshape(-1, 256)
+    )
     expected = ((acc * scale + bias) * 2).clamp(0, 127).round().to(torch.int8)
     kernel = conv_int8_bias_relu(
-        2, 16, 16, ic, 256, kernel_size=kh, padding=kh // 2, num_persistent_blocks=1,
-        requantize=True, use_s_barrier=True, dual_producer=dual,
+        2,
+        16,
+        16,
+        ic,
+        256,
+        kernel_size=kh,
+        padding=kh // 2,
+        num_persistent_blocks=1,
+        requantize=True,
+        use_s_barrier=True,
+        dual_producer=dual,
     )
     actual = kernel(x.cuda(), weight.cuda(), torch.ones(1, device="cuda"), scale.cuda(), bias.cuda(), torch.tensor([2.0], device="cuda"))
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
@@ -503,8 +535,16 @@ def test_int8_s_barrier_consumer_parameter_mapping():
     rows = torch.arange(1, 17).repeat_interleave(16)[:, None]
     expected = (rows * scale + bias).to(torch.int8)  # All results are integers in [1, 123].
     kernel = conv_int8_bias_relu(
-        1, 16, 16, 256, 256, kernel_size=3, padding=1, num_persistent_blocks=1,
-        requantize=True, use_s_barrier=True,
+        1,
+        16,
+        16,
+        256,
+        256,
+        kernel_size=3,
+        padding=1,
+        num_persistent_blocks=1,
+        requantize=True,
+        use_s_barrier=True,
     )
     one = torch.ones(1, device="cuda")
     actual = kernel(x.cuda(), weight.cuda(), one, scale.cuda(), bias.cuda(), one)
@@ -550,8 +590,15 @@ def test_int8_residual_scale_rounding(use_dsl_store):
         (torch.tensor([0.5], device="cuda"), [0, 2, 2, 0, 127, 0, 1, 0]),
     ):
         result = conv2d_int8_bias_relu(
-            data, weight, activation_scale, weight_scale, bias, output_inv_scale=output_inv_scale,
-            residual=residual, residual_scale=scale, use_dsl_matrix_store=use_dsl_store,
+            data,
+            weight,
+            activation_scale,
+            weight_scale,
+            bias,
+            output_inv_scale=output_inv_scale,
+            residual=residual,
+            residual_scale=scale,
+            use_dsl_matrix_store=use_dsl_store,
         )
         expected = torch.tensor(expected_values, dtype=torch.int8).repeat(1, 16, 16, 32)
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
@@ -579,9 +626,13 @@ def test_int8_benchmark_model_metrics_k_padding(tmp_path, channels, issued_chann
     stats.write_text("\n".join(lines) + "\n")
     compute_ops = 2 * 512 * 320 * useful_k
     result = dict(
-        grid_size=2, dtype="int8", gemm_mnk=[512, 320, useful_k], compute_ops=compute_ops,
+        grid_size=2,
+        dtype="int8",
+        gemm_mnk=[512, 320, useful_k],
+        compute_ops=compute_ops,
         options=dict(block_M=block_m, block_N=block_n, block_K=block_k, IC=channels, kernel_size=kernel_size),
-        mmac_tile_units=tile_units, output_tiles_by_cta_distribution=_output_tile_distribution(2, 1, extra_tiles, tile_units),
+        mmac_tile_units=tile_units,
+        output_tiles_by_cta_distribution=_output_tile_distribution(2, 1, extra_tiles, tile_units),
     )
     add_model_metrics(tmp_path, result)
     assert result["output_tiles_by_cu_distribution"] == result["output_tiles_by_cta_distribution"]
@@ -590,11 +641,20 @@ def test_int8_benchmark_model_metrics_k_padding(tmp_path, channels, issued_chann
 
 @pytest.mark.parametrize(
     "m,oc,grid,enabled,tail_m,expected",
-    [(12544, 512, 96, True, 128, 8), (12250, 512, 96, True, 128, 0),
-     (12544, 512, 96, False, 128, 0), (1281, 259, 8, True, 128, 0), (1025, 259, 8, True, 128, 3),
-     (12544, 512, 96, True, 64, 16), (1025, 259, 8, True, 64, 3), (2211, 259, 16, True, 64, 9),
-     (1024, 320, 6, True, 128, 6), (513, 320, 4, True, 128, 3), (1792, 320, 12, True, 64, 12),
-     (1280, 128, 4, True, 128, 2)],
+    [
+        (12544, 512, 96, True, 128, 8),
+        (12250, 512, 96, True, 128, 0),
+        (12544, 512, 96, False, 128, 0),
+        (1281, 259, 8, True, 128, 0),
+        (1025, 259, 8, True, 128, 3),
+        (12544, 512, 96, True, 64, 16),
+        (1025, 259, 8, True, 64, 3),
+        (2211, 259, 16, True, 64, 9),
+        (1024, 320, 6, True, 128, 6),
+        (513, 320, 4, True, 128, 3),
+        (1792, 320, 12, True, 64, 12),
+        (1280, 128, 4, True, 128, 2),
+    ],
 )
 def test_int8_tail_balance_plan(m, oc, grid, enabled, tail_m, expected):
     from perf.convolution.conv_int8 import _int8_tail_balance_count
@@ -639,7 +699,7 @@ def test_int8_tail_die_grouping_policy(oc, grid, main_requested, tail_requested,
     group_main, group_tail = _int8_die_grouping(main_requested, tail_requested, n_blocks, tail_n_blocks, grid)
     assert group_main is main_grouped
     mapped = [_int8_grouped_tail_id(cta, tail_n_blocks, grid) if group_tail else cta for cta in range(grid)]
-    assert mapped[:len(expected)] == expected
+    assert mapped[: len(expected)] == expected
     assert sorted(mapped) == list(range(grid))
 
 
@@ -647,14 +707,14 @@ def test_int8_tail_die_grouping_policy(oc, grid, main_requested, tail_requested,
     "m,oc,grid,steps,requantize,tail_n,expected_count,expected_eff_n",
     [
         # rem=32 (16x8=96+32): 4x (128x128) needs 128 > 96, auto 2x (128x256) needs 64 <= 96
-        (4096, 2048, 96, 4, False, None, 0, 128),      # shallow-K FP16 gated off
-        (4096, 2048, 96, 8, False, None, 64, 256),     # deep-K FP16 auto-enabled
-        (4096, 2048, 96, 9, False, None, 64, 256),     # 3x3 IC=128 FP16 auto-enabled
-        (4096, 2048, 96, 9, True, None, 0, 128),       # 3x3 IC=128 INT8 gated off (break-even)
-        (4096, 2048, 96, 12, True, None, 64, 256),     # steps=12 INT8 auto-enabled
-        (4096, 2048, 96, 18, True, None, 64, 256),     # 3x3 IC=256 INT8 auto-enabled
-        (4096, 2048, 96, 4, False, 256, 64, 256),      # explicit tail_n=256 overrides K-gate
-        (4096, 2048, 96, 9, False, 128, 0, 128),       # explicit tail_n=128 disables 2x fallback
+        (4096, 2048, 96, 4, False, None, 0, 128),  # shallow-K FP16 gated off
+        (4096, 2048, 96, 8, False, None, 64, 256),  # deep-K FP16 auto-enabled
+        (4096, 2048, 96, 9, False, None, 64, 256),  # 3x3 IC=128 FP16 auto-enabled
+        (4096, 2048, 96, 9, True, None, 0, 128),  # 3x3 IC=128 INT8 gated off (break-even)
+        (4096, 2048, 96, 12, True, None, 64, 256),  # steps=12 INT8 auto-enabled
+        (4096, 2048, 96, 18, True, None, 64, 256),  # 3x3 IC=256 INT8 auto-enabled
+        (4096, 2048, 96, 4, False, 256, 64, 256),  # explicit tail_n=256 overrides K-gate
+        (4096, 2048, 96, 9, False, 128, 0, 128),  # explicit tail_n=128 disables 2x fallback
         # rem=34 (26x5=96+34, 2-rect irregular): 2x needs 68 <= 96
         (6656, 1280, 96, 9, False, None, 68, 256),
         # rem=44 (28x5=96+44, 2-rect irregular): 2x needs 88 <= 96
@@ -671,13 +731,37 @@ def test_int8_p1a_tail_n256_auto_gate(m, oc, grid, steps, requantize, tail_n, ex
     m_blocks, n_blocks = (m + 255) // 256, (oc + 255) // 256
     full_waves = (m_blocks * n_blocks) // grid
     kind, group = _select_int8_dual_die_layout(
-        m_blocks, n_blocks, 256, 256, grid, dual_die=True, full_waves=full_waves,
-        m=m, oc=oc, use_tail_balance=True, tail_m=128, tail_n=tail_n, steps=steps, requantize=requantize,
+        m_blocks,
+        n_blocks,
+        256,
+        256,
+        grid,
+        dual_die=True,
+        full_waves=full_waves,
+        m=m,
+        oc=oc,
+        use_tail_balance=True,
+        tail_m=128,
+        tail_n=tail_n,
+        steps=steps,
+        requantize=requantize,
     )
     rects, count, eff_n = _resolve_int8_tail_plan(
-        m, oc, 256, 256, grid, True, True, False,
-        tail_m=128, tail_n=tail_n, layout_kind=kind, group_size=group,
-        allow_irregular=True, steps=steps, requantize=requantize,
+        m,
+        oc,
+        256,
+        256,
+        grid,
+        True,
+        True,
+        False,
+        tail_m=128,
+        tail_n=tail_n,
+        layout_kind=kind,
+        group_size=group,
+        allow_irregular=True,
+        steps=steps,
+        requantize=requantize,
     )
     assert count == expected_count
     assert eff_n == expected_eff_n
@@ -723,9 +807,7 @@ def test_int8_p1a_tail_n256_auto_gate(m, oc, grid, steps, requantize, tail_n, ex
         ((32, 16, 10, 128, 1280), 3, 96, False, {"tail_balance_m": 128}, "Two-Level", True, 128, 128, 96, 16),
     ],
 )
-def test_int8_p2_auto_schedule(
-    shape, ks, grid, requantize, overrides, exp_mode, exp_tb, exp_m, exp_n, exp_grid, exp_tiles
-):
+def test_int8_p2_auto_schedule(shape, ks, grid, requantize, overrides, exp_mode, exp_tb, exp_m, exp_n, exp_grid, exp_tiles):
     from perf.convolution.conv_int8 import select_int8_auto_schedule
 
     plan = select_int8_auto_schedule(
@@ -746,11 +828,20 @@ def test_int8_p2_auto_schedule(
 
 @pytest.mark.parametrize(
     "ic,kh,oc,requantize,tail_m,has_residual",
-    [(128, 1, 512, True, 128, True), (64, 3, 259, False, 128, True), (64, 3, 259, True, 128, True),
-     (128, 1, 512, True, 64, True), (64, 3, 259, True, 64, True), (128, 1, 512, True, 128, False),
-     (128, 1, 512, True, 64, False), (64, 3, 259, True, 64, False),
-     (128, 1, 512, False, 64, True), (64, 3, 259, False, 64, True),
-     (128, 1, 512, False, 64, False), (64, 3, 259, False, 64, False)],
+    [
+        (128, 1, 512, True, 128, True),
+        (64, 3, 259, False, 128, True),
+        (64, 3, 259, True, 128, True),
+        (128, 1, 512, True, 64, True),
+        (64, 3, 259, True, 64, True),
+        (128, 1, 512, True, 128, False),
+        (128, 1, 512, True, 64, False),
+        (64, 3, 259, True, 64, False),
+        (128, 1, 512, False, 64, True),
+        (64, 3, 259, False, 64, True),
+        (128, 1, 512, False, 64, False),
+        (64, 3, 259, False, 64, False),
+    ],
 )
 @pytest.mark.parametrize("block_k", [64, 128], ids=["bk64", "bk128"])
 def test_int8_residual_tail_balance(ic, kh, oc, requantize, tail_m, has_residual, block_k):
@@ -774,7 +865,9 @@ def test_int8_residual_tail_balance(ic, kh, oc, requantize, tail_m, has_residual
     if residual is not None and not requantize:
         residual = residual.half() * 0.25
     expected = torch.nn.functional.conv2d(
-        data.permute(0, 3, 1, 2).float(), weight.permute(0, 3, 1, 2).float(), padding=kh // 2,
+        data.permute(0, 3, 1, 2).float(),
+        weight.permute(0, 3, 1, 2).float(),
+        padding=kh // 2,
     ).permute(0, 2, 3, 1)
     expected = expected * (act_scale * weight_scale) + bias
     if residual is not None:
@@ -782,10 +875,19 @@ def test_int8_residual_tail_balance(ic, kh, oc, requantize, tail_m, has_residual
     expected = torch.relu(expected)
     expected = (expected * 2).clamp(0, 127).round().to(torch.int8) if requantize else expected.half()
     actual = conv2d_int8_bias_relu(
-        data.cuda(), weight.cuda(), act_scale.cuda(), weight_scale.cuda(), bias.cuda(),
-        residual=residual.cuda() if residual is not None else None, residual_scale=residual_scale,
+        data.cuda(),
+        weight.cuda(),
+        act_scale.cuda(),
+        weight_scale.cuda(),
+        bias.cuda(),
+        residual=residual.cuda() if residual is not None else None,
+        residual_scale=residual_scale,
         output_inv_scale=torch.tensor([2.0], device="cuda") if requantize else None,
-        padding=kh // 2, block_K=block_k, num_persistent_blocks=grid, use_tail_balance=True, tail_balance_m=tail_m,
+        padding=kh // 2,
+        block_K=block_k,
+        num_persistent_blocks=grid,
+        use_tail_balance=True,
+        tail_balance_m=tail_m,
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
@@ -816,8 +918,17 @@ def test_int8_compact_tail_balance(rows, grid, tail_m, channels, block_k):
     expected = (data.float() @ weights.reshape(oc, channels).float().T) * 0.0625 + bias + residual.float() * 0.25
     expected = (expected.relu() * 2).round().clamp(0, 127).to(torch.int8)
     actual = conv2d_int8_bias_relu(
-        data.cuda(), weights.cuda(), activation_scale.cuda(), weight_scale.cuda(), bias.cuda(),
-        output_inv_scale=output_inv_scale.cuda(), residual=residual.cuda(), residual_scale=residual_scale.cuda(),
-        num_persistent_blocks=grid, block_K=block_k, use_tail_balance=True, tail_balance_m=tail_m,
+        data.cuda(),
+        weights.cuda(),
+        activation_scale.cuda(),
+        weight_scale.cuda(),
+        bias.cuda(),
+        output_inv_scale=output_inv_scale.cuda(),
+        residual=residual.cuda(),
+        residual_scale=residual_scale.cuda(),
+        num_persistent_blocks=grid,
+        block_K=block_k,
+        use_tail_balance=True,
+        tail_balance_m=tail_m,
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

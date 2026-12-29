@@ -651,6 +651,16 @@ TL_DEVICE CVec mmac_scale_f8f6f4(AVec a, BVec b, CVec c, int off_a, int off_b) {
       a, b, c, RealABType, Lit, Lts, off_a, off_b);
 }
 
+// A GEMM may consume part of a larger copy atom. Keep the allocated segment
+// stride and bank polarity, and shift only the compile-time K coordinate.
+template <typename Layout, int KOffset> struct ScaleKSlice : Layout {
+  static_assert(Layout::descriptor.mode == ScaleRowMode::FixedBank,
+                "K slicing requires a fixed bank across the slice");
+  __host__ __device__ static constexpr int RowOffset(int mn, int k) {
+    return Layout::RowOffset(mn, KOffset + k);
+  }
+};
+
 template <int WarpRows, int WarpCols, int NumKAtoms, int GranularityM,
           int GranularityK_A, int GranularityN, int GranularityK_B,
           int ScaleShapeKA, int ScaleShapeKB, int KPack, int MmacK,
