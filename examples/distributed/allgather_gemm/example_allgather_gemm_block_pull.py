@@ -334,19 +334,19 @@ def persistent_allgather_gemm_pull(M, N, K, rank, world, compute_blocks=64):
         for turn in T.serial(T.ceildiv(tasks, comm_blocks)):
             task = block_id - compute_blocks + turn * comm_blocks
             if task < tasks:
-                row = task // panels
+                # Rotate the flat task before splitting it into row and panel.
+                shard_tasks = local_rows * panels
+                rotated = (task + (rank + 1) * shard_tasks) % (world * shard_tasks)
+                peer = rotated // shard_tasks
+                global_row = rotated // panels
+                local_row = (task // panels) % local_rows
                 panel = task % panels
-                # Own rows are owned by this rank and stay in local_A, so the
-                # task list starts after them and wraps around them: no pulled
-                # panel ever has peer == rank.
-                global_row = (row + (rank + 1) * local_rows) % (M // 256)
-                peer = global_row // local_rows
                 remote = T.make_tensor_from_addr(peers[peer], (M // world, K), dtype)
                 # Keep each read/wait/write group small, but publish only one
                 # ready flag after the whole 256x256 panel has been written.
                 for sub_row in T.serial(256 // chunk_rows):
                     for sub_col in T.serial(256 // chunk_cols):
-                        src_row = global_row % local_rows * 256 + sub_row * chunk_rows
+                        src_row = local_row * 256 + sub_row * chunk_rows
                         dst_row = global_row * 256 + sub_row * chunk_rows
                         col = panel * 256 + sub_col * chunk_cols
                         T.copy(remote[src_row : src_row + chunk_rows, col : col + chunk_cols], payload)
