@@ -36,8 +36,13 @@ def test_patch_embed_geometry(shape, stride, padding, dilation, expected):
 def test_patch_embed_schedule_tail(rows, expected_tail):
     schedule = select_bf16_auto_schedule(rows, 1152, 1536, 96)
     assert schedule == dict(
-        block_M=256, block_N=128, block_K=64, num_stages=2,
-        use_tail_balance=True, group_oc_tiles_on_die=True, use_s_barrier=True,
+        block_M=256,
+        block_N=128,
+        block_K=64,
+        num_stages=2,
+        use_tail_balance=True,
+        group_oc_tiles_on_die=True,
+        use_s_barrier=True,
     )
     tiles = ((rows + schedule["block_M"] - 1) // schedule["block_M"]) * 9
     tail = _plan_tail_balance(tiles, 96, 256, 128, True, 2)
@@ -56,12 +61,21 @@ def test_patch_embed_schedule(rows, cus):
     assert schedule["group_oc_tiles_on_die"] == (cus == 96 and rows != 256)
 
 
-@pytest.mark.parametrize("options", [
-    dict(stride=0), dict(padding=-1), dict(dilation=(1, 0, 1)), dict(stride=(1, 2)),
-    dict(num_persistent_blocks=0), dict(split_k=2), dict(stride=PATCH, split_k=2),
-    dict(bias=torch.empty(7, dtype=torch.bfloat16)), dict(bias=torch.empty(16, dtype=torch.bfloat16)[::2]),
-    dict(bias=torch.empty(8, dtype=torch.bfloat16, device="meta")),
-])
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(stride=0),
+        dict(padding=-1),
+        dict(dilation=(1, 0, 1)),
+        dict(stride=(1, 2)),
+        dict(num_persistent_blocks=0),
+        dict(split_k=2),
+        dict(stride=PATCH, split_k=2),
+        dict(bias=torch.empty(7, dtype=torch.bfloat16)),
+        dict(bias=torch.empty(16, dtype=torch.bfloat16)[::2]),
+        dict(bias=torch.empty(8, dtype=torch.bfloat16, device="meta")),
+    ],
+)
 def test_invalid_conv3d_inputs(options):
     with pytest.raises(ValueError):
         conv3d_bf16(
@@ -100,8 +114,7 @@ def test_patch_embed_uses_input_views(monkeypatch, has_bias):
 @pytest.mark.parametrize(
     "rows,shape,filters,stride,padding,dilation,has_bias,options",
     [
-        (256, PATCH, (128, 3, *PATCH), PATCH, 0, 1, True,
-         dict(auto_schedule=False, block_M=128, use_tail_balance=False)),
+        (256, PATCH, (128, 3, *PATCH), PATCH, 0, 1, True, dict(auto_schedule=False, block_M=128, use_tail_balance=False)),
         (2, (4, 8, 8), (32, 3, 3, 3, 3), 1, 1, 1, True, {}),
         (2, (5, 9, 9), (32, 3, 2, 3, 3), 2, (0, 1, 1), (1, 2, 2), False, {}),
     ],
@@ -121,7 +134,11 @@ def _assert_conv3d_bf16(rows, shape, filters, stride, padding, dilation, has_bia
     kwargs = dict(stride=stride, padding=padding, dilation=dilation)
     reference = F.conv3d(data.float(), weight.float(), bias.float() if has_bias else None, **kwargs)
     actual = conv3d_bf16(
-        data.cuda(), weight.cuda(), bias.cuda() if has_bias else None, **kwargs, **options,
+        data.cuda(),
+        weight.cuda(),
+        bias.cuda() if has_bias else None,
+        **kwargs,
+        **options,
     ).cpu()
     assert actual.dtype == torch.bfloat16
     assert actual.shape == reference.shape
@@ -144,6 +161,12 @@ def _assert_conv3d_bf16(rows, shape, filters, stride, padding, dilation, has_bia
 )
 def test_patch_embed_cta_barrier(rows, patch, options):
     _assert_conv3d_bf16(
-        rows, patch, (128, 3, *patch), patch, 0, 1, True,
+        rows,
+        patch,
+        (128, 3, *patch),
+        patch,
+        0,
+        1,
+        True,
         dict(auto_schedule=False, use_s_barrier=True, **options),
     )
