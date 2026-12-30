@@ -218,10 +218,10 @@ private:
   const int barrier_alignment_bytes_ = 16;
   std::unordered_map<const VarNode *, bool> direct_to_lds_map_;
   std::unordered_set<std::string> buffer_ops_disable_param_names_;
-  // Buffers explicitly authorized for syntax-directed ordinary VM store
-  // address rebasing.  The set is lexical.
+  // Buffers in scope for address rebasing of ordinary VM loads and stores.
   std::unordered_set<std::string> buffer_ops_rebase_param_names_;
   std::unordered_set<const VarNode *> block_index_vars_;
+  ffi::Map<Var, Range> block_index_ranges_;
   std::unordered_set<const VarNode *> thread_index_vars_;
   std::vector<std::string> predicate_stack_;
   /// LetStmt RHS (PrimExpr); used only by IsProvablyZeroOrZeroBroadcast

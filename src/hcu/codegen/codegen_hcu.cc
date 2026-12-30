@@ -96,7 +96,7 @@ struct BufferOffsetSplit {
 
 // Extract blockIdx-dependent, threadIdx-independent additive terms.  This is
 // intentionally syntax-directed: the surrounding buffer annotation is the
-// user's safety contract, so codegen does not attempt range proofs.
+// user's safety contract. Only the swizzled SRD clamp needs a range proof.
 BufferOffsetSplit SplitAnnotatedBufferOffset(
     const PrimExpr &expr, const std::unordered_set<const VarNode *> &block_vars,
     const std::unordered_set<const VarNode *> &thread_vars) {
@@ -2181,8 +2181,22 @@ CodeGenTileLangHCU::GetBufferDesc(DataType t, const BufferNode *buffer,
   BufferDesc desc;
   desc.wave_ptr = GetVarID(buffer_var);
   if (base_offset.defined()) {
-    desc.wave_ptr = "((" + desc.wave_ptr + ") + static_cast<uint64_t>(" +
-                    PrintExpr(base_offset) + "))";
+    // T.view can share a handle with a different element type. Rebase in
+    // the same element units as the residual offset passed to the buffer op.
+    const DataType wide_index = DataType::Int(64);
+    PrimExpr rebase = Cast(wide_index, base_offset);
+    desc.wave_ptr = "(reinterpret_cast<" + data_type + "*>(" + desc.wave_ptr +
+                    ") + " + PrintExpr(rebase) + ")";
+    if (buffer_cache_swizzle_stride_bytes_.has_value()) {
+      // The swizzled SRD range is measured from the new base.
+      PrimExpr remaining = Cast(wide_index, total_size) - rebase;
+      // Elide the clamp only when the launch bounds prove it redundant.
+      arith::Analyzer analyzer;
+      analyzer.Bind(block_index_ranges_);
+      if (!analyzer.CanProveGreaterEqual(remaining, 0))
+        remaining = Max(remaining, make_zero(wide_index));
+      element_space_size = PrintExpr(remaining);
+    }
   }
   desc.offset = PrintExpr(offset);
   desc.element_space_size = element_space_size;
@@ -2204,10 +2218,8 @@ std::string CodeGenTileLangHCU::GetVecLoadWithPredicate(
     DataType t, const BufferNode *buffer, PrimExpr base,
     const std::string &pred) {
   if (CanUseVMBufferOps(buffer, t.lanes())) {
-    // Address-rebase annotations are store-only until ordinary VM loads have
-    // been validated independently.  Async/direct-to-LDS loads likewise pass
-    // false at their call sites.
-    auto desc = GetBufferDesc(t, buffer, base, false);
+    // Ordinary VM loads honor the same rebase annotation as stores.
+    auto desc = GetBufferDesc(t, buffer, base);
     std::string data_type = HcuCkTemplateElemType(t);
     std::ostringstream os;
     os << "*(";
@@ -3945,6 +3957,7 @@ void CodeGenTileLangHCU::AddFunction(const PrimFunc &f) {
   buffer_ops_disable_param_names_.clear();
   buffer_ops_rebase_param_names_.clear();
   block_index_vars_.clear();
+  block_index_ranges_.clear();
   thread_index_vars_.clear();
   PostOrderVisit(f->body, [&](const ObjectRef &object) {
     const auto *attr = object.as<AttrStmtNode>();
@@ -3954,9 +3967,12 @@ void CodeGenTileLangHCU::AddFunction(const PrimFunc &f) {
     if (!iter)
       return;
     const std::string thread_tag = iter->thread_tag;
-    if (thread_tag.rfind("blockIdx.", 0) == 0)
+    if (thread_tag.rfind("blockIdx.", 0) == 0) {
       block_index_vars_.insert(iter->var.get());
-    else if (thread_tag.rfind("threadIdx.", 0) == 0)
+      block_index_ranges_.Set(
+          iter->var,
+          Range::FromMinExtent(make_zero(attr->value.dtype()), attr->value));
+    } else if (thread_tag.rfind("threadIdx.", 0) == 0)
       thread_index_vars_.insert(iter->var.get());
   });
   cp_async_resource_var_names_.clear();

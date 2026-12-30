@@ -76,12 +76,13 @@ def annotate_direct_to_lds(buffers):
 
 
 def annotate_buffer_ops_rebase(buffers):
-    """Authorize blockIdx-based rebasing of ordinary HCU VM buffer stores.
+    """Authorize blockIdx-based rebasing of ordinary HCU VM buffer loads and stores.
 
     Codegen moves blockIdx-dependent, threadIdx-independent additive address
-    terms into the resource's 64-bit base pointer.  The caller guarantees that
-    the resulting per-thread offsets are valid.  Loads, async copies, and
-    direct-to-LDS operations are unaffected.
+    terms into the resource's 64-bit base pointer in units of the accessed
+    view's element type. The caller must ensure that the remaining per-thread
+    offsets are valid for both reads and writes. Async copies and direct-to-LDS
+    operations are unaffected.
     """
     if isinstance(buffers, dict):
         rebase_map = {buffer.data: IntImm("int32", 1 if enabled else 0) for buffer, enabled in buffers.items()}
