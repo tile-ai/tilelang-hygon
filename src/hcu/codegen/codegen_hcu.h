@@ -246,6 +246,7 @@ private:
   // address rebasing.  The set is lexical.
   std::unordered_set<std::string> buffer_ops_rebase_param_names_;
   std::unordered_set<const VarNode *> block_index_vars_;
+  ffi::Map<Var, Range> block_index_ranges_;
   std::unordered_set<const VarNode *> thread_index_vars_;
   std::vector<std::string> predicate_stack_;
   /// LetStmt RHS (PrimExpr); used only by IsProvablyZeroOrZeroBroadcast
