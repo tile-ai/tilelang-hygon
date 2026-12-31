@@ -39,6 +39,36 @@ using namespace tirx;
 
 namespace {
 
+// Different blocks can read the same memory through different branches.
+// Keep a swizzle stride only if all loads of the buffer agree.
+class LoadSwizzleCollector : public StmtExprVisitor {
+public:
+  std::unordered_map<Var, int64_t, ObjectPtrHash, ObjectPtrEqual> strides;
+
+private:
+  void VisitStmt_(const AttrStmtNode *op) final {
+    const int64_t previous = stride_;
+    if (op->attr_key == tl::attr::kHcuBufferCacheSwizzleStride)
+      stride_ = Downcast<IntImm>(op->value)->value;
+    StmtExprVisitor::VisitStmt_(op);
+    stride_ = previous;
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (op->buffer.scope() == "global") {
+      // Scalar loads go through GetBufferRef even in a swizzled scope.
+      const int64_t stride =
+          op->dtype.lanes() == op->buffer->dtype.lanes() ? 0 : stride_;
+      auto [it, inserted] = strides.emplace(op->buffer->data, stride);
+      if (!inserted && it->second != stride)
+        it->second = 0;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  int64_t stride_{0};
+};
+
 class BufferOffsetDependencyChecker : public StmtExprVisitor {
 public:
   enum class Kind { kBlock, kThread };
@@ -2458,7 +2488,8 @@ void CodeGenTileLangHCU::EmitPackedX2Call(const std::string &tl_func,
 
 CodeGenTileLangHCU::BufferDesc
 CodeGenTileLangHCU::GetBufferDesc(DataType t, const BufferNode *buffer,
-                                  PrimExpr offset, bool allow_address_rebase) {
+                                  PrimExpr offset, bool allow_address_rebase,
+                                  bool allow_cache_swizzle) {
   const VarNode *buffer_var = buffer->data.get();
   std::string scope;
 
@@ -2525,7 +2556,7 @@ CodeGenTileLangHCU::GetBufferDesc(DataType t, const BufferNode *buffer,
     PrimExpr rebase = Cast(wide_index, base_offset);
     desc.wave_ptr = "(reinterpret_cast<" + data_type + "*>(" + desc.wave_ptr +
                     ") + " + PrintExpr(rebase) + ")";
-    if (buffer_cache_swizzle_stride_bytes_.has_value()) {
+    if (allow_cache_swizzle && buffer_cache_swizzle_stride_bytes_.has_value()) {
       // The swizzled SRD range is measured from the new base.
       PrimExpr remaining = Cast(wide_index, total_size) - rebase;
       // Elide the clamp only when the launch bounds prove it redundant.
@@ -2556,14 +2587,18 @@ std::string CodeGenTileLangHCU::GetVecLoadWithPredicate(
     DataType t, const BufferNode *buffer, PrimExpr base,
     const std::string &pred) {
   if (CanUseVMBufferOps(buffer, t.lanes())) {
-    // Async/direct-to-LDS loads likewise pass false at their call sites.
-    auto desc = GetBufferDesc(t, buffer, base);
+    const auto it = load_swizzle_strides_.find(buffer->data);
+    const bool swizzled =
+        buffer_cache_swizzle_stride_bytes_.has_value() &&
+        (it == load_swizzle_strides_.end() || it->second != 0);
+    auto desc =
+        GetBufferDesc(t, buffer, base, /*allow_address_rebase=*/true, swizzled);
     std::string data_type = HcuCkTemplateElemType(t);
     std::ostringstream os;
     os << "*(";
     PrintType(t, os);
     os << "*)&(tl::";
-    if (buffer_cache_swizzle_stride_bytes_.has_value()) {
+    if (swizzled) {
       os << "hcu_buffer_load_cache_swizzle<"
          << buffer_cache_swizzle_stride_bytes_.value() << ", ";
     } else {
@@ -4758,6 +4793,9 @@ void CodeGenTileLangHCU::AddFunction(const PrimFunc &f) {
   ReserveKeywordsAsUnique();
   buffer_ops_disable_param_names_.clear();
   buffer_ops_rebase_param_names_.clear();
+  LoadSwizzleCollector collector;
+  collector(f->body);
+  load_swizzle_strides_ = std::move(collector.strides);
   block_index_vars_.clear();
   block_index_ranges_.clear();
   thread_index_vars_.clear();
