@@ -10,6 +10,7 @@ import torch
 import tilelang
 import tilelang.hcu.language as TH
 import tilelang.language as T
+import tilelang.testing
 from tilelang import tvm
 
 
@@ -163,6 +164,31 @@ def test_view_rebase_swizzle_dynamic_range():
     line = next(line for line in source.splitlines() if "hcu_buffer_load_cache_swizzle" in line)
     assert "reinterpret_cast<float*>(view) +" in line
     assert "max(" in line and "blockIdx.x" in line
+
+
+@tilelang.testing.requires_rocm
+@pytest.mark.parametrize("width,stride,swizzled", [(64, 256, False), (16, 128, False), (16, 256, True)])
+def test_load_swizzle_across_branches(width, stride, swizzled):
+    @T.prim_func
+    def main(W: T.Tensor((2, 128, 256), "int32"), D: T.Tensor((2, 2, 128, 128), "int32")):
+        view = T.view(W, (2, 32768 // stride, stride), "int32")
+        with T.Kernel(2, 2, threads=256) as (bx, by):
+            TH.annotate_buffer_ops_rebase([W])
+            if bx == 0:
+                narrow = T.alloc_fragment((128, 16), "int32")
+                T.copy(W[by, 0, 0], narrow)
+                T.copy(narrow, D[by, 0, 0, 0])
+            else:
+                other = T.alloc_fragment((128, width), "int32")
+                T.copy(view[by, 0, 0], other)
+                T.copy(other, D[by, 1, 0, 0])
+
+    target = hcu_target("gfx946")
+    with target:
+        source = tilelang.lower(main, target=target).kernel_source
+    assert source.count("hcu_buffer_load_cache_swizzle<1024,") == (2 if swizzled else 0)
+    assert source.count("hcu_buffer_load<") == (0 if swizzled else 2)
+    assert "hcu_buffer_store_cache_swizzle<512," in source
 
 
 def test_view_rebase_swizzle_dynamic_load(target):

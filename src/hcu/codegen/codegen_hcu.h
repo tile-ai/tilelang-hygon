@@ -130,7 +130,8 @@ private:
   bool IsScopePartOfType() const final { return false; }
 
   BufferDesc GetBufferDesc(DataType t, const BufferNode *buffer, PrimExpr base,
-                           bool allow_address_rebase = true);
+                           bool allow_address_rebase = true,
+                           bool allow_cache_swizzle = true);
   std::string GetVecLoadWithPredicate(DataType t, const BufferNode *buffer,
                                       PrimExpr base, const std::string &pred);
   void PrintVecStoreWithPredicate(const BufferNode *buffer, DataType t,
@@ -272,6 +273,8 @@ private:
   int mls_resource_object_counter_{0};
   bool wdra_init_emitted_{false};
   std::optional<int64_t> buffer_cache_swizzle_stride_bytes_;
+  std::unordered_map<Var, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      load_swizzle_strides_;
   Target target_;
 };
 
